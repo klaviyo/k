@@ -17,7 +17,7 @@ use crate::FieldErrors;
 use crate::areas::automation::{
     Skill, SkillDraft, SkillWriteError, archive_skill, create_skill, skill_by_id, update_skill,
 };
-use crate::areas::principals::{PrincipalError, Result, RoleRow};
+use crate::areas::principals::{PrincipalError, PrincipalWrite, Result, RoleRow, upsert_principal};
 use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
@@ -887,7 +887,10 @@ pub struct RoleMemberWrite {
     pub slack_channel_id: Option<String>,
 }
 
-async fn resolve_member(pool: &PgPool, write: &RoleMemberWrite) -> Result<i64> {
+/// The principals a member write names. A person is one principal; a Slack
+/// channel is every principal that names the channel, created in the form the
+/// Slack ingress uses when there is none yet.
+async fn resolve_member(pool: &PgPool, write: &RoleMemberWrite, actor: i64) -> Result<Vec<i64>> {
     let principal = clean(&write.principal_id);
     let email = clean(&write.email);
     let channel = clean(&write.slack_channel_id);
@@ -911,7 +914,9 @@ async fn resolve_member(pool: &PgPool, write: &RoleMemberWrite) -> Result<i64> {
             }
             None => None,
         };
-        return found.ok_or_else(|| model::Principal::not_found().into());
+        return found
+            .map(|id| vec![id])
+            .ok_or_else(|| model::Principal::not_found().into());
     }
     if let Some(email) = email {
         let user_id: Option<i64> = sqlx::query_scalar(
@@ -924,37 +929,48 @@ async fn resolve_member(pool: &PgPool, write: &RoleMemberWrite) -> Result<i64> {
             Some(user_id) => user_principal(pool, user_id).await?,
             None => None,
         };
-        return principal.ok_or_else(|| {
+        return principal.map(|id| vec![id]).ok_or_else(|| {
             errors.add("email", "is not an active Console user");
             errors.into()
         });
     }
-    let channel = channel.unwrap_or_default();
-    let found: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
-         ORDER BY id LIMIT 2",
-    )
-    .bind(&channel)
-    .fetch_all(pool)
-    .await?;
-    match found.as_slice() {
-        [id] => Ok(*id),
-        [] => {
-            errors.add(
-                "slack_channel_id",
-                "has no principal yet; mention the agent in that channel once",
-            );
-            Err(errors.into())
-        }
-        _ => {
-            errors.add(
-                "slack_channel_id",
-                "matches more than one principal; add it by principal_id",
-            );
-            Err(errors.into())
-        }
+    let channel = channel.unwrap_or_default().to_uppercase();
+    if !SLACK_CHANNEL_ID.is_match(&channel) {
+        errors.add("slack_channel_id", "is not a Slack channel id");
+        return Err(errors.into());
     }
+    let found = channel_principals(pool, &channel).await?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    // The agent has not been used in the channel yet. Create its principal the
+    // way the runtime names it for a Slack thread key without a workspace
+    // (`centaur_iron_control::principal`), so the first message finds the role.
+    let foreign_id = format!("slack-channel-{}", channel.to_lowercase());
+    let write: PrincipalWrite = serde_json::from_value(json!({
+        "foreign_id": foreign_id,
+        "name": format!("Slack Channel {channel}"),
+        "kind": "slack_channel",
+        "slack_channel_id": channel,
+    }))
+    .map_err(|error| PrincipalError::Internal(error.to_string()))?;
+    let (view, _) = upsert_principal(pool, &foreign_id, &write, actor).await?;
+    Ok(vec![view.row.id])
 }
+
+/// Every principal that names Slack channel `channel`.
+async fn channel_principals(pool: &PgPool, channel: &str) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
+         ORDER BY id",
+    )
+    .bind(channel)
+    .fetch_all(pool)
+    .await?)
+}
+
+static SLACK_CHANNEL_ID: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[CG][A-Z0-9]{8,}$").expect("valid regex"));
 
 /// The Console principal of an active user, created if the user does not have
 /// one yet. `None` when the user is missing or not active.
@@ -977,26 +993,33 @@ pub async fn add_role_member(
     write: &RoleMemberWrite,
     actor: i64,
 ) -> Result<bool> {
-    let principal_id = resolve_member(pool, write).await?;
+    let principal_ids = resolve_member(pool, write, actor).await?;
     let mut tx = pool.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-         VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
-    )
-    .bind(principal_id)
-    .bind(role_id)
-    .bind(timestamp::now())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if inserted {
-        invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-        let detail = member_detail(&mut tx, principal_id).await?;
+    let mut added = Vec::new();
+    for principal_id in &principal_ids {
+        let inserted = sqlx::query(
+            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
+        )
+        .bind(principal_id)
+        .bind(role_id)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if inserted {
+            invalidate::invalidate(&mut tx, Scope::Principal(*principal_id)).await?;
+            added.push(*principal_id);
+        }
+    }
+    // One history entry per member, however many principals name it.
+    if let Some(first) = added.first() {
+        let detail = member_detail(&mut tx, *first).await?;
         record_revision(&mut tx, role_id, Some(actor), "member_added", detail).await?;
     }
     tx.commit().await?;
-    Ok(inserted)
+    Ok(!added.is_empty())
 }
 
 /// Removes the role from a principal.
@@ -1009,17 +1032,25 @@ pub async fn remove_role_member(
     let principal_id = model::Principal::decode_oid(principal_oid.trim())
         .ok_or_else(model::Principal::not_found)?;
     let mut tx = pool.begin().await?;
-    let deleted =
-        sqlx::query("DELETE FROM principal_roles WHERE principal_id = $1 AND role_id = $2")
-            .bind(principal_id)
-            .bind(role_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-    if deleted == 0 {
+    // Unbinding a channel unbinds every principal that names it.
+    let removed: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM principal_roles WHERE role_id = $2 AND principal_id IN ( \
+           SELECT $1 UNION SELECT sibling.id FROM principals me \
+           JOIN principals sibling ON sibling.kind = 'slack_channel' \
+             AND sibling.slack_channel_id = me.slack_channel_id \
+           WHERE me.id = $1 AND me.kind = 'slack_channel') \
+         RETURNING principal_id",
+    )
+    .bind(principal_id)
+    .bind(role_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !removed.contains(&principal_id) {
         return Err(model::PrincipalRole::not_found().into());
     }
-    invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
+    for removed_id in removed {
+        invalidate::invalidate(&mut tx, Scope::Principal(removed_id)).await?;
+    }
     let detail = member_detail(&mut tx, principal_id).await?;
     record_revision(&mut tx, role_id, Some(actor), "member_removed", detail).await?;
     tx.commit().await?;
@@ -1052,6 +1083,21 @@ struct MemberRow {
     slack_channel_id: Option<String>,
     slack_channel_name: Option<String>,
     user_email: Option<String>,
+}
+
+/// One row per Slack channel: a channel named by several principals is listed
+/// once, by the first of them.
+fn dedup_channels(members: Vec<MemberRow>) -> Vec<MemberRow> {
+    let mut seen = std::collections::HashSet::new();
+    members
+        .into_iter()
+        .filter(
+            |member| match (&member.kind[..], &member.slack_channel_id) {
+                ("slack_channel", Some(channel)) => seen.insert(channel.clone()),
+                _ => true,
+            },
+        )
+        .collect()
 }
 
 pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfilePayload> {
@@ -1108,7 +1154,7 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
                 owned: skill.owned,
             })
             .collect(),
-        members: members
+        members: dedup_channels(members)
             .into_iter()
             .map(|member| RoleMemberPayload {
                 principal_id: model::Principal::oid(member.id),

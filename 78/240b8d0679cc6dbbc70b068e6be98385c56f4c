@@ -1,0 +1,23 @@
+crates/centaur-api-server/src/console/areas/role_profiles.rs
+  s_2e52529ba235e4::t_493a11507866e1 1-275
+crates/centaur-console-db/src/areas/role_profiles.rs
+  s_2e52529ba235e4::t_b770cec5314de3 1-7,11-302,304-388,390-412,414-593,595-623,625-724,727-730,737-1007,1013-1070,1072-1134,1136-1216
+crates/centaur-console-db/migrations/0010_role_profiles.sql
+  s_2e52529ba235e4::t_b97a81dfbdcda4 1-45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.7",
+  "base_commit_sha": "78240b8d0679cc6dbbc70b068e6be98385c56f4c",
+  "prompts": {},
+  "sessions": {
+    "s_2e52529ba235e4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "47f1f7cf-30bc-4dd3-81b9-4679ff9b96f2",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Cody Patnaude <cody.patnaude@klaviyo.com>"
+    }
+  }
+}

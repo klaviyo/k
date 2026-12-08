@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 
 use crate::FieldErrors;
+use crate::areas::automation::{
+    Skill, SkillDraft, SkillWriteError, archive_skill, create_skill, skill_by_id, update_skill,
+};
 use crate::areas::principals::{PrincipalError, Result, RoleRow};
 use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
@@ -97,6 +100,9 @@ pub struct RoleSkillPayload {
     pub visibility: String,
     pub always_apply: bool,
     pub archived: bool,
+    /// Whether the skill belongs to this role, rather than being a catalog
+    /// skill the role links to.
+    pub owned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -106,6 +112,8 @@ pub struct RoleMemberPayload {
     pub name: Option<String>,
     pub kind: String,
     pub slack_channel_id: Option<String>,
+    /// The channel's name, when it is a public channel the bot knows.
+    pub slack_channel_name: Option<String>,
     /// The Console user this principal belongs to, when it is a person's.
     pub user_email: Option<String>,
 }
@@ -381,12 +389,14 @@ struct LinkedSkillRow {
     visibility: String,
     always_apply: bool,
     archived: bool,
+    owned: bool,
 }
 
 async fn linked_skills(conn: &mut PgConnection, role_id: i64) -> Result<Vec<LinkedSkillRow>> {
     Ok(sqlx::query_as(
         "SELECT skills.id, skills.name, skills.description, skills.visibility, \
-                rs.always_apply, skills.archived_at IS NOT NULL AS archived \
+                rs.always_apply, skills.archived_at IS NOT NULL AS archived, \
+                COALESCE(skills.role_id = rs.role_id, false) AS owned \
          FROM role_skills rs JOIN skills ON skills.id = rs.skill_id \
          WHERE rs.role_id = $1 ORDER BY skills.name ASC, skills.id ASC",
     )
@@ -396,9 +406,10 @@ async fn linked_skills(conn: &mut PgConnection, role_id: i64) -> Result<Vec<Link
 }
 
 /// Replaces a role's linked skills. `actor` must be able to read every skill
-/// it adds, so a role cannot be used to reach someone else's private skill. A
-/// skill that is not given to the agent in full has to be one the agent can
-/// read on demand, which means a shared one.
+/// it adds, so a role cannot be used to reach someone else's private skill,
+/// and a skill another role owns is never linkable. A skill the role owns
+/// that is left out of the list is archived: it exists only as part of the
+/// role.
 async fn replace_skills(
     conn: &mut PgConnection,
     role_id: i64,
@@ -429,35 +440,28 @@ async fn replace_skills(
         if wanted.iter().any(|(existing, _)| *existing == id) {
             continue;
         }
-        let row: Option<(String, String, bool, i32)> = sqlx::query_as(
-            "SELECT skills.name, skills.visibility, \
-               (skills.visibility = 'shared' OR skills.user_id = $2 \
+        let row: Option<(bool, bool, i32)> = sqlx::query_as(
+            "SELECT \
+               (skills.role_id IS NULL AND (skills.visibility = 'shared' OR skills.user_id = $2 \
                 OR skills.id IN (SELECT skill_id FROM skill_editors WHERE user_id = $2) \
-                OR skills.id IN (SELECT skill_id FROM skill_readers WHERE user_id = $2)) \
+                OR skills.id IN (SELECT skill_id FROM skill_readers WHERE user_id = $2))) \
                  AS readable, \
+               (skills.role_id IS NOT NULL AND skills.role_id <> $3) AS foreign_owned, \
                octet_length(skills.content) \
              FROM skills WHERE skills.id = $1 AND skills.archived_at IS NULL",
         )
         .bind(id)
         .bind(actor)
+        .bind(role_id)
         .fetch_optional(&mut *conn)
         .await?;
         let already_linked = existing.contains(&id);
         match row {
             None if already_linked => wanted.push((id, skill.always_apply)),
             None => errors.add("skills", format!("{:?} was not found", skill.id)),
-            Some((name, visibility, readable, bytes)) => {
-                if !(readable || actor_is_admin || already_linked) {
+            Some((readable, foreign_owned, bytes)) => {
+                if foreign_owned || !(readable || actor_is_admin || already_linked) {
                     errors.add("skills", format!("{:?} was not found", skill.id));
-                    continue;
-                }
-                if !skill.always_apply && visibility != "shared" {
-                    errors.add(
-                        "skills",
-                        format!(
-                            "{name:?} is private, so it must be always applied or shared first"
-                        ),
-                    );
                     continue;
                 }
                 if skill.always_apply {
@@ -480,6 +484,15 @@ async fn replace_skills(
         return Err(errors.into());
     }
     let ids: Vec<i64> = wanted.iter().map(|(id, _)| *id).collect();
+    sqlx::query(
+        "UPDATE skills SET archived_at = now(), updated_at = now(), \
+             lock_version = lock_version + 1 \
+         WHERE role_id = $1 AND archived_at IS NULL AND NOT (id = ANY($2))",
+    )
+    .bind(role_id)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM role_skills WHERE role_id = $1 AND NOT (skill_id = ANY($2))")
         .bind(role_id)
         .bind(&ids)
@@ -500,6 +513,185 @@ async fn replace_skills(
         .await?;
     }
     Ok(())
+}
+
+// --- skills a role owns ----------------------------------------------------
+
+/// The fields of a skill a role owns. `lock_version` guards an update against
+/// a concurrent edit; a create ignores it.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RoleSkillDraft {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub lock_version: Option<i32>,
+}
+
+/// A role-owned skill in full, for the edit form.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RoleOwnedSkillPayload {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub lock_version: i32,
+    pub updated_at: String,
+}
+
+impl From<Skill> for RoleOwnedSkillPayload {
+    fn from(skill: Skill) -> Self {
+        Self {
+            id: skill.oid(),
+            name: skill.name,
+            description: skill.description,
+            instructions: skill.content,
+            lock_version: skill.lock_version,
+            updated_at: skill.updated_at,
+        }
+    }
+}
+
+fn skill_draft(write: &RoleSkillDraft) -> SkillDraft {
+    SkillDraft {
+        name: write.name.clone(),
+        description: write.description.clone(),
+        content: write.instructions.clone(),
+        visibility: Some("private".to_owned()),
+        listed_in_prompt: Some(false),
+        lock_version: write.lock_version,
+        lock_version_supplied: write.lock_version.is_some(),
+    }
+}
+
+fn skill_write_error(error: SkillWriteError) -> PrincipalError {
+    let mut errors = FieldErrors::new();
+    match error {
+        SkillWriteError::Invalid(errors) => return errors.into(),
+        SkillWriteError::Missing => return model::Skill::not_found().into(),
+        SkillWriteError::Error(error) => return error.into(),
+        SkillWriteError::Stale => errors.add_base(
+            "This skill was changed by someone else. Reload it and apply your edit again.",
+        ),
+        SkillWriteError::Conflicts => errors.add("name", "has already been taken"),
+    }
+    errors.into()
+}
+
+/// The active skill `skill_oid` names, when `role_id` owns it.
+async fn owned_skill(pool: &PgPool, role_id: i64, skill_oid: &str) -> Result<Skill> {
+    let id = model::Skill::decode_oid(skill_oid).ok_or_else(model::Skill::not_found)?;
+    let owned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM skills \
+         WHERE id = $1 AND role_id = $2 AND archived_at IS NULL)",
+    )
+    .bind(id)
+    .bind(role_id)
+    .fetch_one(pool)
+    .await?;
+    if !owned {
+        return Err(model::Skill::not_found().into());
+    }
+    Ok(skill_by_id(pool, id)
+        .await?
+        .ok_or_else(model::Skill::not_found)?)
+}
+
+pub async fn show_role_skill(
+    pool: &PgPool,
+    role_id: i64,
+    skill_oid: &str,
+) -> Result<RoleOwnedSkillPayload> {
+    Ok(owned_skill(pool, role_id, skill_oid).await?.into())
+}
+
+/// Creates a skill that belongs to the role and links it. The skill is
+/// private and stays out of the catalog; holding the role is the only way to
+/// read or edit it.
+pub async fn create_role_skill(
+    pool: &PgPool,
+    role_id: i64,
+    write: &RoleSkillDraft,
+    actor: i64,
+) -> Result<RoleOwnedSkillPayload> {
+    let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM role_skills WHERE role_id = $1")
+        .bind(role_id)
+        .fetch_one(pool)
+        .await?;
+    if usize::try_from(linked).unwrap_or(usize::MAX) >= ROLE_SKILLS_MAX {
+        let mut errors = FieldErrors::new();
+        errors.add_base(format!(
+            "This role already has the most skills it can hold ({ROLE_SKILLS_MAX})."
+        ));
+        return Err(errors.into());
+    }
+    let skill = create_skill(pool, actor, skill_draft(write), &[], &[])
+        .await
+        .map_err(skill_write_error)?;
+    let attach = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("UPDATE skills SET role_id = $2 WHERE id = $1")
+            .bind(skill.id)
+            .bind(role_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO role_skills (role_id, skill_id, always_apply, created_by_id, created_at) \
+             VALUES ($1, $2, false, $3, $4)",
+        )
+        .bind(role_id)
+        .bind(skill.id)
+        .bind(actor)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?;
+        record_revision(
+            &mut tx,
+            role_id,
+            Some(actor),
+            "skill_created",
+            json!({ "skill_id": skill.oid(), "name": skill.name }),
+        )
+        .await?;
+        invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
+        tx.commit().await?;
+        Result::Ok(())
+    };
+    if let Err(error) = attach.await {
+        // Without the role the skill would be a stray private skill of the
+        // actor's; take it back out.
+        archive_skill(pool, skill.id).await?;
+        return Err(error);
+    }
+    Ok(skill.into())
+}
+
+pub async fn update_role_skill(
+    pool: &PgPool,
+    role_id: i64,
+    skill_oid: &str,
+    write: &RoleSkillDraft,
+    actor: i64,
+) -> Result<RoleOwnedSkillPayload> {
+    let skill = owned_skill(pool, role_id, skill_oid).await?;
+    let updated = update_skill(pool, &skill, skill_draft(write), None, None)
+        .await
+        .map_err(skill_write_error)?;
+    let mut tx = pool.begin().await?;
+    record_revision(
+        &mut tx,
+        role_id,
+        Some(actor),
+        "skill_updated",
+        json!({ "skill_id": updated.oid(), "name": updated.name }),
+    )
+    .await?;
+    invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
+    tx.commit().await?;
+    Ok(updated.into())
 }
 
 /// Appends one entry to a role's history.
@@ -858,6 +1050,7 @@ struct MemberRow {
     name: Option<String>,
     kind: String,
     slack_channel_id: Option<String>,
+    slack_channel_name: Option<String>,
     user_email: Option<String>,
 }
 
@@ -870,6 +1063,9 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
     let skills = linked_skills(&mut conn, role_id).await?;
     let members: Vec<MemberRow> = sqlx::query_as(
         "SELECT p.id, p.foreign_id, p.name, p.kind, p.slack_channel_id, \
+           (SELECT c.name FROM slack_bot_channels c \
+              WHERE c.channel_id = p.slack_channel_id AND c.private = false \
+              ORDER BY c.channel_id LIMIT 1) AS slack_channel_name, \
            COALESCE(u.email, (SELECT iu.email FROM user_identities ui \
               JOIN users iu ON iu.id = ui.user_id \
               WHERE p.kind = 'slack_dm' AND ui.provider = 'slack' \
@@ -909,6 +1105,7 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
                 visibility: skill.visibility,
                 always_apply: skill.always_apply,
                 archived: skill.archived,
+                owned: skill.owned,
             })
             .collect(),
         members: members
@@ -919,6 +1116,7 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
                 name: member.name,
                 kind: member.kind,
                 slack_channel_id: member.slack_channel_id,
+                slack_channel_name: member.slack_channel_name,
                 user_email: member.user_email,
             })
             .collect(),

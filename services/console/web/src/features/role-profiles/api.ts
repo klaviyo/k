@@ -1,5 +1,6 @@
 import { useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 
+import type { SlackChannelLoader, SlackChannelOption } from "@/components/slack-channel-picker";
 import { api, type DataEnvelope } from "@/lib/api";
 import { createQueryKeys } from "@/lib/query-keys";
 
@@ -33,6 +34,25 @@ export interface RoleSkill {
   visibility: "private" | "shared";
   always_apply: boolean;
   archived: boolean;
+  /** The skill belongs to this role, rather than being a catalog skill it links to. */
+  owned: boolean;
+}
+
+/** A skill a role owns, in full. */
+export interface RoleOwnedSkill {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  lock_version: number;
+  updated_at: string;
+}
+
+export interface RoleSkillInput {
+  name: string;
+  description: string;
+  instructions: string;
+  lock_version?: number;
 }
 
 export interface RoleMember {
@@ -41,6 +61,7 @@ export interface RoleMember {
   name: string | null;
   kind: string;
   slack_channel_id: string | null;
+  slack_channel_name: string | null;
   user_email: string | null;
 }
 
@@ -117,6 +138,18 @@ export function useRoleProfile(id: string) {
   });
 }
 
+export function useRoleSkill(roleId: string, skillId: string) {
+  return useSuspenseQuery({
+    queryKey: [...roleProfileKeys.detail(roleId), "skills", skillId],
+    queryFn: ({ signal }) =>
+      api.get<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills/${skillId}`, undefined, signal),
+    select: (body) => body.data,
+    // The edit form starts from what is stored now, not from a cached copy.
+    staleTime: 0,
+    gcTime: 0,
+  });
+}
+
 export function useRoleGrants(id: string) {
   return useQuery({
     queryKey: [...roleProfileKeys.detail(id), "grants"],
@@ -161,6 +194,16 @@ export async function updateRoleProfile(qc: QueryClient, id: string, data: RoleP
   await refresh(qc, id);
 }
 
+export async function createRoleSkill(qc: QueryClient, roleId: string, data: RoleSkillInput) {
+  await api.post<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills`, { data });
+  await refresh(qc, roleId);
+}
+
+export async function updateRoleSkill(qc: QueryClient, roleId: string, skillId: string, data: RoleSkillInput) {
+  await api.patch<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills/${skillId}`, { data });
+  await refresh(qc, roleId);
+}
+
 export async function addRoleMember(qc: QueryClient, id: string, data: RoleMemberInput) {
   await api.post<DataEnvelope<RoleProfile>>(`${base}/${id}/members`, { data });
   await refresh(qc, id);
@@ -180,3 +223,17 @@ export async function removeRoleGrant(qc: QueryClient, id: string, grantId: stri
   await api.delete(`${base}/${id}/grants/${grantId}`);
   await refresh(qc, id);
 }
+
+interface ChannelOptionsResponse {
+  data: SlackChannelOption[];
+  meta: { catalog_error: string | null };
+}
+
+/**
+ * Channel search for the member picker: public channels plus private channels
+ * the caller's linked Slack account shares with the bot.
+ */
+export const roleChannelLoader: SlackChannelLoader = async (query, signal) => {
+  const body = await api.get<ChannelOptionsResponse>(`${base}/slack_channel_options`, { q: query }, signal);
+  return { options: body.data, error: body.meta.catalog_error };
+};

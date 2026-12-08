@@ -10,24 +10,29 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get},
 };
 use centaur_console_db::{
     ConsoleUser,
     areas::{
+        automation::{
+            ChannelOption, MAX_CHANNEL_OPTIONS, catalog_error, slack_channel_options,
+            slack_policy_for_user,
+        },
         principals::{
             GrantWrite, Grantee, console_grant_payload, create_grant, destroy_grant, list_grants,
         },
         role_profiles::{
-            RoleMemberWrite, RoleProfileWrite, add_role_member, attachable_secrets, can_edit_role,
-            create_role_profile, manageable_role_ids, owns_static_secret, record_revision_on,
-            remove_role_member, role_history, show_role_profile, update_role_profile,
+            RoleMemberWrite, RoleProfileWrite, RoleSkillDraft, add_role_member, attachable_secrets,
+            can_edit_role, create_role_profile, create_role_skill, manageable_role_ids,
+            owns_static_secret, record_revision_on, remove_role_member, role_history,
+            show_role_profile, show_role_skill, update_role_profile, update_role_skill,
         },
     },
     model::{ConsoleModel, Grant as GrantModel, Role as RoleModel},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
@@ -35,7 +40,7 @@ use crate::{
     console::{
         guard::GuardedRoutes,
         http::{ConsoleError, created_data, json_data, no_content},
-        request::ConsoleData,
+        request::{ConsoleData, ConsoleQuery},
     },
 };
 
@@ -46,6 +51,10 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
         .console_user(
             "/role_profiles/attachable_secrets",
             get(attachable_secrets_handler),
+        )
+        .console_user(
+            "/role_profiles/slack_channel_options",
+            get(slack_channel_options_handler),
         )
         .console_user(
             "/role_profiles/{id}",
@@ -66,6 +75,14 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
         .console_user(
             "/role_profiles/{id}/grants/{grant_id}",
             delete(remove_grant_handler),
+        )
+        .console_user(
+            "/role_profiles/{id}/skills",
+            axum::routing::post(create_skill_handler),
+        )
+        .console_user(
+            "/role_profiles/{id}/skills/{skill_id}",
+            get(show_skill_handler).patch(update_skill_handler),
         )
         .console_user("/role_profiles/{id}/history", get(history_handler))
 }
@@ -149,6 +166,43 @@ async fn update_handler(
     Ok(json_data(role))
 }
 
+// Skills a role owns. They are reached only through the role, so each handler
+// needs nothing beyond the caller being able to manage it.
+
+async fn create_skill_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+    ConsoleData(write): ConsoleData<RoleSkillDraft>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = manageable_role(&pool, &id, &user).await?;
+    let skill = create_role_skill(&pool, role_id, &write, user.id).await?;
+    Ok(created_data(skill))
+}
+
+async fn show_skill_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = manageable_role(&pool, &id, &user).await?;
+    Ok(json_data(show_role_skill(&pool, role_id, &skill_id).await?))
+}
+
+async fn update_skill_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, skill_id)): Path<(String, String)>,
+    ConsoleData(write): ConsoleData<RoleSkillDraft>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = manageable_role(&pool, &id, &user).await?;
+    let skill = update_role_skill(&pool, role_id, &skill_id, &write, user.id).await?;
+    Ok(json_data(skill))
+}
+
 async fn add_member_handler(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -192,6 +246,49 @@ async fn attachable_secrets_handler(
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
     Ok(json_data(attachable_secrets(&pool, user.id).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChannelOptionsQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ChannelOptionsPayload {
+    data: Vec<ChannelOption>,
+    meta: ChannelOptionsMeta,
+}
+
+#[derive(Serialize)]
+struct ChannelOptionsMeta {
+    catalog_error: Option<String>,
+}
+
+/// Channel search for the member picker. It shows what the caller could see
+/// in Slack: public channels, plus private channels the caller's linked Slack
+/// account shares with the bot. A channel outside that set can still be added
+/// by id.
+async fn slack_channel_options_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    ConsoleQuery(query): ConsoleQuery<ChannelOptionsQuery>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let policy = slack_policy_for_user(&pool, user.id).await?;
+    let data =
+        slack_channel_options(&pool, &policy, query.q.as_deref(), MAX_CHANNEL_OPTIONS).await?;
+    let catalog_error = catalog_error(&pool, &policy).await?;
+    let mut response = axum::Json(ChannelOptionsPayload {
+        data,
+        meta: ChannelOptionsMeta { catalog_error },
+    })
+    .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 /// Body of `POST /role_profiles/{id}/grants`: the secret to attach. The

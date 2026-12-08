@@ -5,11 +5,14 @@
 //! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test inserts uniquely named rows, so tests can
 //! share one database and run in parallel.
 
+use centaur_console_db::areas::automation::{
+    SkillsTab, catalog_skill, editable_skill, list_skills, role_linked_skill,
+};
 use centaur_console_db::areas::principals::PrincipalError;
 use centaur_console_db::areas::role_profiles::{
-    RoleMemberWrite, RoleProfileWrite, add_role_member, can_edit_role, create_role_profile,
-    manageable_role_ids, remove_role_member, role_history, session_role_profile,
-    update_role_profile,
+    RoleMemberWrite, RoleProfileWrite, RoleSkillDraft, add_role_member, can_edit_role,
+    create_role_profile, create_role_skill, manageable_role_ids, remove_role_member, role_history,
+    session_role_profile, show_role_skill, update_role_profile, update_role_skill,
 };
 use centaur_console_db::model::{ConsoleModel, Principal, Role, Skill};
 use serde_json::json;
@@ -320,16 +323,13 @@ async fn writes_are_validated_and_recorded_in_the_history() {
         .await
         .unwrap_err();
     assert!(matches!(error, PrincipalError::Validation(_)));
-    // A private skill the agent cannot read on demand has to be applied in full.
-    let error = update(json!({ "skills": [{ "id": own_private }] }))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, PrincipalError::Validation(_)));
 
+    // The actor's own private skill links either way: the role gives the
+    // session the skill, so it need not be applied in full.
     let saved = update(json!({
         "model": "model-a",
         "reasoning_effort": "high",
-        "skills": [{ "id": shared }, { "id": own_private, "always_apply": true }],
+        "skills": [{ "id": shared }, { "id": own_private }],
     }))
     .await
     .unwrap();
@@ -463,4 +463,130 @@ async fn a_session_takes_settings_from_one_role_and_skills_from_all() {
         .execute(&fx.pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let creator = fx.user("creator").await;
+    let outsider = fx.user("outsider").await;
+    fx.console_principal(creator).await;
+    let outsider_principal = fx.console_principal(outsider).await;
+    let channel = format!("C{}", fx.unique[..10].to_uppercase());
+    let channel_principal = fx
+        .slack_principal("channel", "slack_channel", "", Some(&channel), creator)
+        .await;
+    let role = fx.role(creator, json!({ "name": "Checkout" })).await;
+    let other_role = fx.role(outsider, json!({ "name": "Search" })).await;
+
+    let name = format!("rollback-{}", fx.unique);
+    let draft: RoleSkillDraft = serde_json::from_value(json!({
+        "name": name,
+        "description": "How to roll back.",
+        "instructions": "Revert the deploy.",
+    }))
+    .unwrap();
+    let skill = create_role_skill(&fx.pool, role, &draft, creator)
+        .await
+        .unwrap();
+    let profile = update_role_profile(&fx.pool, role, &RoleProfileWrite::default(), creator, false)
+        .await
+        .unwrap();
+    assert_eq!(profile.skills.len(), 1);
+    assert!(profile.skills[0].owned);
+    assert!(!profile.skills[0].always_apply);
+
+    // Not in the catalog for anyone, its author included, and not editable
+    // through the skills area.
+    for viewer in [creator, outsider] {
+        assert!(
+            catalog_skill(&fx.pool, Some(viewer), &skill.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        editable_skill(&fx.pool, creator, &skill.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for tab in [SkillsTab::Mine, SkillsTab::Directory, SkillsTab::Catalog] {
+        let listed = list_skills(&fx.pool, Some(creator), tab, None)
+            .await
+            .unwrap();
+        assert!(listed.iter().all(|listed| listed.name != name));
+    }
+
+    // Another role can neither read nor link it.
+    assert!(
+        show_role_skill(&fx.pool, other_role, &skill.id)
+            .await
+            .is_err()
+    );
+    let link: RoleProfileWrite =
+        serde_json::from_value(json!({ "skills": [{ "id": skill.id }] })).unwrap();
+    let error = update_role_profile(&fx.pool, other_role, &link, outsider, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PrincipalError::Validation(_)));
+
+    // A session reads it by name once its principal holds the role.
+    assert!(
+        role_linked_skill(&fx.pool, channel_principal, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    add_role_member(
+        &fx.pool,
+        role,
+        &member(json!({ "slack_channel_id": channel })),
+        creator,
+    )
+    .await
+    .unwrap();
+    let read = role_linked_skill(&fx.pool, channel_principal, &name)
+        .await
+        .unwrap()
+        .expect("the role gives the channel the skill");
+    assert_eq!(read.content, "Revert the deploy.");
+    assert!(
+        role_linked_skill(&fx.pool, outsider_principal, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Editing goes through the role; a stale lock version is refused.
+    let edit: RoleSkillDraft = serde_json::from_value(json!({
+        "instructions": "Revert, then page the owner.",
+        "lock_version": skill.lock_version,
+    }))
+    .unwrap();
+    let edited = update_role_skill(&fx.pool, role, &skill.id, &edit, creator)
+        .await
+        .unwrap();
+    assert_eq!(edited.instructions, "Revert, then page the owner.");
+    assert_eq!(edited.name, name);
+    let error = update_role_skill(&fx.pool, role, &skill.id, &edit, creator)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PrincipalError::Validation(_)));
+
+    // Leaving it out of the role's skills deletes it.
+    let cleared: RoleProfileWrite = serde_json::from_value(json!({ "skills": [] })).unwrap();
+    update_role_profile(&fx.pool, role, &cleared, creator, false)
+        .await
+        .unwrap();
+    assert!(show_role_skill(&fx.pool, role, &skill.id).await.is_err());
+    assert!(
+        role_linked_skill(&fx.pool, channel_principal, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

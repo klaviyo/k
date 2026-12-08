@@ -2317,6 +2317,19 @@ async fn sandbox_visible_skill(
     Ok(skill.ok_or_else(|| no_store(record_not_found(SkillModel::not_found()))))
 }
 
+async fn sandbox_role_skill(
+    pool: &sqlx::PgPool,
+    context: &SandboxContext,
+    reference: &str,
+) -> Result<Option<db::Skill>, ApiError> {
+    let Some(principal) = sandbox_principal(pool, context).await? else {
+        return Ok(None);
+    };
+    db::role_linked_skill(pool, principal.id, reference)
+        .await
+        .map_err(internal)
+}
+
 async fn sandbox_skills_index(
     State(state): State<AppState>,
     context: SandboxContext,
@@ -2389,7 +2402,12 @@ async fn sandbox_skills_show(
     let user = sandbox_linked_user(&pool, &context).await?;
     let skill = match sandbox_visible_skill(&pool, user.as_ref().map(|user| user.id), &id).await? {
         Ok(skill) => skill,
-        Err(response) => return Ok(response),
+        // A skill linked to one of the session principal's roles is readable
+        // through the role, whatever the catalog shows this principal.
+        Err(response) => match sandbox_role_skill(&pool, &context, &id).await? {
+            Some(skill) => skill,
+            None => return Ok(response),
+        },
     };
     Ok(no_store(
         Json(DataPayload {

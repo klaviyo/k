@@ -1989,11 +1989,15 @@ const SKILL_COLUMNS: &str = "skills.id, skills.user_id, skills.name, skills.desc
      to_char(skills.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as created_at, \
      to_char(skills.updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at";
 
+/// A skill that belongs to the catalog. A role-owned skill is reached through
+/// its role (`areas::role_profiles`), never through a user's own access.
+const CATALOG_SKILL: &str = "skills.role_id IS NULL";
+
 /// `Skill.editable_by(user)`: the caller's own active skills and the ones it
 /// edits.
 fn editable_scope(bind: &str) -> String {
     format!(
-        "(skills.archived_at IS NULL AND (skills.user_id = {bind} \
+        "({CATALOG_SKILL} AND skills.archived_at IS NULL AND (skills.user_id = {bind} \
           OR skills.id IN (SELECT skill_id FROM skill_editors WHERE user_id = {bind})))"
     )
 }
@@ -2007,7 +2011,8 @@ fn read_grant(bind: &str) -> String {
 /// caller owns, edits, or may read.
 fn catalog_scope(bind: &str) -> String {
     format!(
-        "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR {editable} OR {read}))",
+        "({CATALOG_SKILL} AND skills.archived_at IS NULL \
+          AND (skills.visibility = 'shared' OR {editable} OR {read}))",
         editable = editable_scope(bind),
         read = read_grant(bind)
     )
@@ -2017,17 +2022,23 @@ fn catalog_scope(bind: &str) -> String {
 /// shared with it for reading.
 fn mine_scope(bind: &str) -> String {
     format!(
-        "({editable} OR (skills.archived_at IS NULL AND skills.visibility = 'private' AND {read}))",
+        "({editable} OR ({CATALOG_SKILL} AND skills.archived_at IS NULL \
+          AND skills.visibility = 'private' AND {read}))",
         editable = editable_scope(bind),
         read = read_grant(bind)
     )
+}
+
+/// Every shared active catalog skill.
+fn shared_scope() -> String {
+    format!("({CATALOG_SKILL} AND skills.archived_at IS NULL AND skills.visibility = 'shared')")
 }
 
 /// [`catalog_scope`] for a caller that may be anonymous.
 fn catalog_scope_for(viewer_id: Option<i64>) -> String {
     match viewer_id {
         Some(viewer_id) => catalog_scope(&format!("{viewer_id}")),
-        None => "(skills.archived_at IS NULL AND skills.visibility = 'shared')".to_owned(),
+        None => shared_scope(),
     }
 }
 
@@ -2043,9 +2054,7 @@ pub async fn list_skills(
         (SkillsTab::Mine, None) => "false".to_owned(),
         // The directory tab is the shared active scope, not the wider catalog
         // scope the show action uses.
-        (SkillsTab::Directory, _) => {
-            "(skills.archived_at IS NULL AND skills.visibility = 'shared')".to_owned()
-        }
+        (SkillsTab::Directory, _) => shared_scope(),
         (SkillsTab::Catalog, viewer_id) => catalog_scope_for(viewer_id),
     };
     match query.map(str::trim).filter(|query| !query.is_empty()) {
@@ -2127,6 +2136,41 @@ pub async fn catalog_skill_by_name(
     Ok(rows.into_iter().next())
 }
 
+/// SQL: a role held by principal `{principal}`, or one every principal holds.
+fn role_of_principal(principal: &str) -> String {
+    format!(
+        "(roles.assign_by_default OR roles.id IN \
+           (SELECT role_id FROM principal_roles WHERE principal_id = {principal}))"
+    )
+}
+
+/// An active skill linked to one of a principal's roles, by OID or by name.
+/// This is how an agent reads a role's skill on demand: the role, not the
+/// skill's own visibility, is what gives the session the skill.
+pub async fn role_linked_skill(
+    pool: &PgPool,
+    principal_id: i64,
+    reference: &str,
+) -> Result<Option<Skill>> {
+    let by_id = model::Skill::decode_oid(reference);
+    let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
+         WHERE skills.archived_at IS NULL \
+           AND (($2::bigint IS NOT NULL AND skills.id = $2) \
+             OR ($2::bigint IS NULL AND skills.name = $3)) \
+           AND skills.id IN (SELECT rs.skill_id FROM role_skills rs \
+             JOIN roles ON roles.id = rs.role_id WHERE {}) \
+         ORDER BY skills.id LIMIT 1",
+        role_of_principal("$1")
+    )))
+    .bind(principal_id)
+    .bind(by_id)
+    .bind(reference)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().next())
+}
+
 /// A skill the caller may edit.
 pub async fn editable_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result<Option<Skill>> {
     let Some(id) = model::Skill::decode_oid(reference) else {
@@ -2147,7 +2191,8 @@ pub async fn admin_unshareable_skill(
     find_skill(
         pool,
         &format!(
-            "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR skills.user_id = {user_id}))"
+            "({CATALOG_SKILL} AND skills.archived_at IS NULL \
+              AND (skills.visibility = 'shared' OR skills.user_id = {user_id}))"
         ),
         id,
     )
@@ -2161,7 +2206,7 @@ pub async fn owned_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result
     };
     find_skill(
         pool,
-        &format!("(skills.archived_at IS NULL AND skills.user_id = {user_id})"),
+        &format!("({CATALOG_SKILL} AND skills.archived_at IS NULL AND skills.user_id = {user_id})"),
         id,
     )
     .await

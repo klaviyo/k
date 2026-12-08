@@ -10,6 +10,18 @@ const roleProfiles: FeatureModule = {
       lazy: () => import("./pages/RoleProfilesList").then((m) => ({ Component: m.default })),
     },
     {
+      path: "/console/my-roles/new",
+      lazy: () => import("./pages/RoleProfileNew").then((m) => ({ Component: m.default })),
+    },
+    {
+      path: "/console/my-roles/:id/skills/new",
+      lazy: () => import("./pages/RoleSkillNew").then((m) => ({ Component: m.default })),
+    },
+    {
+      path: "/console/my-roles/:id/skills/:skillId/edit",
+      lazy: () => import("./pages/RoleSkillEdit").then((m) => ({ Component: m.default })),
+    },
+    {
       path: "/console/my-roles/:id",
       lazy: () => import("./pages/RoleProfileDetail").then((m) => ({ Component: m.default })),
     },

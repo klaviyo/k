@@ -18,6 +18,8 @@ pub enum IronProxyConfigError {
     },
     #[error("invalid OPENAI_BASE_URL {value:?}: {reason}")]
     InvalidOpenAiBaseUrl { value: String, reason: String },
+    #[error("invalid ANTHROPIC_BASE_URL {value:?}: {reason}")]
+    InvalidAnthropicBaseUrl { value: String, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, IronProxyConfigError>;

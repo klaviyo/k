@@ -8,7 +8,6 @@ import { BackLink } from "@/components/back-link";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { LocalTime } from "@/components/local-time";
 import { PageHeader } from "@/components/page-header";
-import { RequireAccess } from "@/components/require-access";
 import { SlackChannelPicker } from "@/components/slack-channel-picker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -49,11 +48,9 @@ const DEFAULT_OPTION = "__default__";
 export default function RoleProfileDetailPage() {
   const { id = "" } = useParams();
   return (
-    <RequireAccess allowed={(me) => me.user.status === "active"}>
-      <Suspense fallback={<div className="text-sm text-muted-foreground">Loading role...</div>}>
-        <RoleProfileDetail key={id} id={id} />
-      </Suspense>
-    </RequireAccess>
+    <Suspense fallback={<div className="text-sm text-muted-foreground">Loading role...</div>}>
+      <RoleProfileDetail key={id} id={id} />
+    </Suspense>
   );
 }
 
@@ -97,7 +94,24 @@ function RoleProfileDetail({ id }: { id: string }) {
         )}
       />
       {error && <ErrorAlert>{error}</ErrorAlert>}
-      {admin ? <SettingsSection key={role.updated_at} role={role} run={run} /> : <ReadOnlySettings role={role} />}
+      {admin ? (
+        <SettingsSection
+          key={JSON.stringify([
+            role.id,
+            role.name,
+            role.team?.id ?? null,
+            role.description,
+            role.harness,
+            role.model,
+            role.reasoning_effort,
+            role.repos,
+          ])}
+          role={role}
+          run={run}
+        />
+      ) : (
+        <ReadOnlySettings role={role} />
+      )}
       <SkillsSection role={role} run={run} admin={admin} />
       <BindingsSection role={role} run={run} admin={admin} />
       <SecretsSection role={role} run={run} admin={admin} />
@@ -146,11 +160,13 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
   async function onSave(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
+    const initialTeam = role.team?.id ?? DEFAULT_OPTION;
+    const teamChanged = team !== initialTeam;
     await run(
       () =>
         updateRoleProfile(qc, role.id, {
           name,
-          team_id: team === DEFAULT_OPTION ? null : team,
+          ...(teamChanged ? { team_id: team === DEFAULT_OPTION ? null : team } : {}),
           description: description.trim() || null,
           harness,
           model: model.trim() || null,
@@ -411,8 +427,8 @@ function ImportSkillSheet({
         <SheetHeader>
           <SheetTitle>Import skill</SheetTitle>
           <SheetDescription>
-            Add an existing skill to this role: a shared one, or a private one you can read. Everyone on the role
-            gets it through the agent.
+            Link an existing shared or private skill to this role. Agents running on this role's bound surfaces can
+            read it.
           </SheetDescription>
         </SheetHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-4">
@@ -634,20 +650,27 @@ function revisionSummary(entry: RoleRevision): string {
 
 function HistorySection({ id }: { id: string }) {
   const history = useRoleHistory(id);
+  const entries = history.data ?? [];
   return (
     <Card className="space-y-4 p-6">
       <h2 className="text-base font-semibold">History</h2>
       {history.isError && <ErrorAlert>{errorMessage(history.error)}</ErrorAlert>}
       {!history.isError && (
-        <ul className="divide-y rounded-md border">
-          {(history.data ?? []).map((entry) => (
-            <li key={entry.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-              <span className="min-w-0 flex-1 truncate">{revisionSummary(entry)}</span>
-              <span className="text-xs text-muted-foreground">{entry.actor_email ?? "system"}</span>
-              <LocalTime value={entry.created_at} className="text-xs text-muted-foreground" />
-            </li>
-          ))}
-        </ul>
+        history.isLoading ? (
+          <p className="text-sm text-muted-foreground">Loading history...</p>
+        ) : entries.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No history yet.</p>
+        ) : (
+          <ul className="divide-y rounded-md border">
+            {entries.map((entry) => (
+              <li key={entry.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+                <span className="min-w-0 flex-1 truncate">{revisionSummary(entry)}</span>
+                <span className="text-xs text-muted-foreground">{entry.actor_email ?? "system"}</span>
+                <LocalTime value={entry.created_at} className="text-xs text-muted-foreground" />
+              </li>
+            ))}
+          </ul>
+        )
       )}
     </Card>
   );

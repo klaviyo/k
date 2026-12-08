@@ -2162,7 +2162,8 @@ Creation derives an omitted slug from the name. Member entries include
 
 Role settings are `description`, `harness`, `model`, `reasoning_effort`, and
 `repos`. The `skills` array replaces the stored links with entries containing
-a skill OID in `id` and an optional `always_apply` flag. Profile responses
+a skill OID in `id` and an optional `always_apply` flag; Console admins may
+link any active shared or private catalog skill by OID. Profile responses
 include `team` as `{ "id", "slug", "name" }` or `null`. Bindings are limited to
 Slack channels, Discord channels, Teams conversations, and Linear issues.
 A team-owned role cannot be assigned by default, and a default role cannot
@@ -2358,14 +2359,15 @@ prompt for agent turns. Admin-only.
     "default_sandbox_workflows_write_enabled": false,
     "default_role_ids": ["role_…"],
     "system_prompt": null,
-    "roles": [{ "id": "role_…", "foreign_id": "infra", "name": "Infra", "assign_by_default": true }],
+    "roles": [{ "id": "role_…", "foreign_id": "infra", "name": "Infra", "assign_by_default": true, "team_id": null }],
     "updated_at": "…"
   }
 }
 ```
 
-`roles` lists every role (by name, then foreign ID). New principals with no
-preassigned roles receive the roles in `default_role_ids`.
+`roles` lists every role (by name, then foreign ID), including `team_id` when
+a team owns the role. New principals with no preassigned roles receive the
+roles in `default_role_ids`.
 
 `system_prompt` is the deployment's custom system prompt, or `null` when unset.
 Only `nanocode` threads apply it so far: the brain adds it after its built-in
@@ -2376,8 +2378,9 @@ new threads.
 `default_sandbox_*` fields (`default_sandbox_repo_cache` is `none`, `public`,
 or `all`) and `default_role_ids`, a list of role oids that replaces the default
 set (`[]` clears it; omitted keeps it), and `system_prompt`, stored trimmed
-(`null` or a blank string clears it; at most 32 KiB). Invalid values and
-unknown role oids return `422` and change nothing. The response matches `GET`.
+(`null` or a blank string clears it; at most 32 KiB). Invalid values, unknown
+role oids, and team-owned roles in `default_role_ids` return `422` and change
+nothing. The response matches `GET`.
 
 #### Slack Connect workspaces
 

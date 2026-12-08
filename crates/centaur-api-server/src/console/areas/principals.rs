@@ -24,7 +24,7 @@ use centaur_console_db::{
         RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload, assign_role,
         console_grant_payload, console_principal_payload,
         console_show_grant as console_grant_by_oid, create_grant, create_principal, create_role,
-        delete_principal, delete_role, destroy_grant, destroy_slack_channel_permission,
+        delete_principal, delete_role_with_actor, destroy_grant, destroy_slack_channel_permission,
         effective_grants, find_principal_by_foreign_id, find_principal_by_oid,
         find_role_by_foreign_id, find_role_by_oid, grant_payload, like_pattern,
         load_principal_view, load_role_view, permission_channel_ids, principal_payload,
@@ -521,8 +521,9 @@ async fn console_show_role(
 async fn console_delete_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    user: ConsoleUser,
 ) -> Result<Response, ConsoleError> {
-    role_delete_response(&state, &id).await
+    role_delete_response(&state, &id, Some(user.id)).await
 }
 
 async fn console_principal_roles(
@@ -816,7 +817,7 @@ async fn bearer_delete_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
-    role_delete_response(&state, &id).await
+    role_delete_response(&state, &id, None).await
 }
 
 async fn bearer_upsert_role_permission(
@@ -984,10 +985,14 @@ async fn role_show_response(state: &AppState, id: &str) -> Result<Response, Cons
     Ok(json_data(role_payload(&view)))
 }
 
-async fn role_delete_response(state: &AppState, id: &str) -> Result<Response, ConsoleError> {
+async fn role_delete_response(
+    state: &AppState,
+    id: &str,
+    actor: Option<i64>,
+) -> Result<Response, ConsoleError> {
     let pool = pool(state)?;
     let view = role_view(&pool, id).await?;
-    delete_role(&pool, &view).await?;
+    delete_role_with_actor(&pool, view.row.id, actor).await?;
     Ok(no_content())
 }
 

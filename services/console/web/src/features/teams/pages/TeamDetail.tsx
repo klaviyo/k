@@ -8,6 +8,7 @@ import { BackLink } from "@/components/back-link";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { LocalTime } from "@/components/local-time";
 import { PageHeader } from "@/components/page-header";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -40,7 +41,15 @@ function TeamDetail({ id }: { id: string }) {
           <>
             <Button variant="secondary" onClick={() => setEditing(true)}>Edit team</Button>
             <ConfirmDialog
-              trigger={<Button variant="destructive">Delete team</Button>}
+              trigger={
+                <Button
+                  variant="destructive"
+                  disabled={team.roles.length > 0}
+                  title={team.roles.length > 0 ? "Reassign or delete this team's roles first." : undefined}
+                >
+                  Delete team
+                </Button>
+              }
               title={`Delete ${team.name}?`}
               description="This removes the team and its member roster."
               confirmLabel="Delete team"
@@ -85,11 +94,25 @@ function TeamDetail({ id }: { id: string }) {
         ) : (
           <ul className="divide-y rounded-md border">
             {team.roles.map((role) => (
-              <li key={role.id} className="px-3 py-2 text-sm">
-                <Link to={`/console/my-roles/${role.id}`} className="font-medium text-primary hover:underline">
-                  {role.name ?? role.id}
-                </Link>
-                {role.description && <p className="text-xs text-muted-foreground">{role.description}</p>}
+              <li key={role.id} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
+                <div className="min-w-0 flex-1">
+                  <Link to={`/console/my-roles/${role.id}`} className="font-medium text-primary hover:underline">
+                    {role.name ?? role.id}
+                  </Link>
+                  {role.description && <p className="text-xs text-muted-foreground">{role.description}</p>}
+                </div>
+                {(role.harness || role.model || role.reasoning_effort) && (
+                  <div className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
+                    {role.harness && <span>{role.harness}</span>}
+                    {role.model && <span>{role.model}</span>}
+                    {role.reasoning_effort && <Badge variant="outline">{role.reasoning_effort}</Badge>}
+                  </div>
+                )}
+                <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                  <span>{role.skill_count} {role.skill_count === 1 ? "skill" : "skills"}</span>
+                  <span>·</span>
+                  <span>{role.binding_count} {role.binding_count === 1 ? "binding" : "bindings"}</span>
+                </div>
               </li>
             ))}
           </ul>

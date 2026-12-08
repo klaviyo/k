@@ -1,7 +1,7 @@
 //! Human ownership and Console visibility for roles.
 
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use time::PrimitiveDateTime;
 
 use crate::FieldErrors;
@@ -9,10 +9,15 @@ use crate::areas::principals::{PrincipalError, Result, present};
 use crate::model::{ConsoleModel, Role, Team, User};
 use crate::timestamp;
 
+pub const TEAM_NAME_MAX_CHARS: usize = 120;
+pub const TEAM_DESCRIPTION_MAX_CHARS: usize = 2000;
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct TeamWrite {
-    pub name: Option<String>,
-    pub slug: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub slug: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     pub description: Option<Option<String>>,
 }
@@ -84,17 +89,20 @@ pub struct TeamDetail {
     pub roles: Vec<TeamRole>,
 }
 
-pub async fn team_summary(
-    conn: &mut PgConnection,
+pub async fn team_summary<'e, E>(
+    executor: E,
     id: Option<i64>,
-) -> crate::Result<Option<RoleTeamSummary>> {
+) -> crate::Result<Option<RoleTeamSummary>>
+where
+    E: PgExecutor<'e>,
+{
     let Some(id) = id else {
         return Ok(None);
     };
     Ok(
         sqlx::query_as("SELECT id, slug, name FROM teams WHERE id = $1")
             .bind(id)
-            .fetch_optional(conn)
+            .fetch_optional(executor)
             .await?,
     )
 }
@@ -108,7 +116,13 @@ pub async fn has_membership(pool: &PgPool, user_id: i64) -> crate::Result<bool> 
     )
 }
 
-const TEAMS: &str = "    SELECT t.id, t.slug, t.name, t.description, t.created_at, t.updated_at,            (SELECT count(*) FROM team_members tm WHERE tm.team_id = t.id) AS member_count,            (SELECT count(*) FROM roles r WHERE r.team_id = t.id) AS role_count     FROM teams t WHERE ($1::bigint IS NULL OR EXISTS (        SELECT 1 FROM team_members tm WHERE tm.team_id = t.id AND tm.user_id = $1    ))";
+const TEAMS: &str = "\
+    SELECT t.id, t.slug, t.name, t.description, t.created_at, t.updated_at, \
+           (SELECT count(*) FROM team_members tm WHERE tm.team_id = t.id) AS member_count, \
+           (SELECT count(*) FROM roles r WHERE r.team_id = t.id) AS role_count \
+    FROM teams t WHERE ($1::bigint IS NULL OR EXISTS ( \
+        SELECT 1 FROM team_members tm WHERE tm.team_id = t.id AND tm.user_id = $1 \
+    ))";
 
 /// A missing viewer id means the caller has Console admin access.
 pub async fn list_teams(pool: &PgPool, viewer_id: Option<i64>) -> Result<Vec<TeamPayload>> {
@@ -140,13 +154,20 @@ pub async fn show_team(pool: &PgPool, id: i64, viewer_id: Option<i64>) -> Result
         .await?;
     let team = team_payload(&mut tx, id, viewer_id).await?;
     let members: Vec<(i64, String, Option<String>, PrimitiveDateTime)> = sqlx::query_as(
-        "SELECT u.id, u.email, u.name, tm.created_at          FROM team_members tm JOIN users u ON u.id = tm.user_id          WHERE tm.team_id = $1 ORDER BY lower(u.email), u.id",
+        "SELECT u.id, u.email, u.name, tm.created_at \
+         FROM team_members tm JOIN users u ON u.id = tm.user_id \
+         WHERE tm.team_id = $1 ORDER BY lower(u.email), u.id",
     )
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
     let roles: Vec<TeamRole> = sqlx::query_as(
-        "SELECT r.id, r.name, rs.description, rs.harness, rs.model, rs.reasoning_effort,                 (SELECT count(*) FROM role_skills s WHERE s.role_id = r.id) AS skill_count,                 (SELECT count(*) FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id                  WHERE pr.role_id = r.id AND p.kind = ANY($2)) AS binding_count          FROM roles r LEFT JOIN role_settings rs ON rs.role_id = r.id          WHERE r.team_id = $1 ORDER BY r.name NULLS LAST, r.id",
+        "SELECT r.id, r.name, rs.description, rs.harness, rs.model, rs.reasoning_effort, \
+                (SELECT count(*) FROM role_skills s WHERE s.role_id = r.id) AS skill_count, \
+                (SELECT count(*) FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id \
+                 WHERE pr.role_id = r.id AND p.kind = ANY($2)) AS binding_count \
+         FROM roles r LEFT JOIN role_settings rs ON rs.role_id = r.id \
+         WHERE r.team_id = $1 ORDER BY r.name NULLS LAST, r.id",
     )
     .bind(id)
     .bind(super::role_profiles::SURFACE_KINDS)
@@ -201,9 +222,22 @@ fn team_write_error(error: sqlx::Error) -> PrincipalError {
     }
 }
 
-fn validate(name: &str, slug: &str) -> Result<()> {
+fn clean_description(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate(name: &str, slug: &str, description: Option<&str>) -> Result<()> {
+    let mut errors = FieldErrors::new();
     if name.is_empty() {
-        return Err(validation("name", "can't be blank"));
+        errors.add("name", "can't be blank");
+    } else if name.chars().count() > TEAM_NAME_MAX_CHARS {
+        errors.add(
+            "name",
+            format!("is too long (maximum is {TEAM_NAME_MAX_CHARS} characters)"),
+        );
     }
     let mut bytes = slug.bytes();
     if slug.len() > 63
@@ -212,30 +246,52 @@ fn validate(name: &str, slug: &str) -> Result<()> {
             .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(validation(
+        errors.add(
             "slug",
             "must start with a lowercase letter or number and contain at most 63 lowercase letters, numbers, or hyphens",
-        ));
+        );
     }
-    Ok(())
+    if description.is_some_and(|text| text.chars().count() > TEAM_DESCRIPTION_MAX_CHARS) {
+        errors.add(
+            "description",
+            format!("is too long (maximum is {TEAM_DESCRIPTION_MAX_CHARS} characters)"),
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.into())
+    }
 }
 
 pub async fn create_team(pool: &PgPool, write: &TeamWrite, actor: i64) -> Result<TeamPayload> {
-    let name = write.name.as_deref().unwrap_or_default().trim();
-    let slug = write.slug.clone().unwrap_or_else(|| slug_from_name(name));
-    validate(name, &slug)?;
+    let name = write
+        .name
+        .as_ref()
+        .and_then(|value| value.as_deref())
+        .unwrap_or_default()
+        .trim();
+    let slug = match &write.slug {
+        Some(Some(value)) => value.trim().to_owned(),
+        Some(None) => String::new(),
+        None => slug_from_name(name),
+    };
+    let description = clean_description(write.description.as_ref().and_then(|d| d.as_deref()));
+    validate(name, &slug, description.as_deref())?;
     let mut tx = pool.begin().await?;
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO teams (name, slug, description, created_by_id, created_at, updated_at)          VALUES ($1, $2, $3, $4, $5, $5) RETURNING id",
-    )
-    .bind(name)
-    .bind(slug)
-    .bind(write.description.as_ref().and_then(|description| description.as_deref()))
-    .bind(actor)
-    .bind(timestamp::now())
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(team_write_error)?;
+    let sql = crate::write::insert_returning_sql(
+        Team::TABLE,
+        &["name", "slug", "description", "created_by_id"],
+        "id",
+    );
+    let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(name)
+        .bind(slug)
+        .bind(description.as_deref())
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(team_write_error)?;
     let team = team_payload(&mut tx, id, None).await?;
     tx.commit().await?;
     Ok(team)
@@ -249,15 +305,26 @@ pub async fn update_team(pool: &PgPool, id: i64, write: &TeamWrite) -> Result<Te
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(Team::not_found)?;
-    let name = write.name.as_deref().map(str::trim).unwrap_or(&row.name);
-    let slug = write.slug.as_deref().unwrap_or(&row.slug);
-    let description = write.description.as_ref().unwrap_or(&row.description);
-    validate(name, slug)?;
+    let name = match &write.name {
+        Some(Some(value)) => value.trim(),
+        Some(None) => "",
+        None => &row.name,
+    };
+    let slug = match &write.slug {
+        Some(Some(value)) => value.trim(),
+        Some(None) => "",
+        None => &row.slug,
+    };
+    let description = match &write.description {
+        Some(value) => clean_description(value.as_deref()),
+        None => row.description,
+    };
+    validate(name, slug, description.as_deref())?;
     let sql = crate::write::update_changed_sql(Team::TABLE, &["name", "slug", "description"]);
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .bind(slug)
-        .bind(description)
+        .bind(description.as_deref())
         .bind(row.id)
         .execute(&mut *tx)
         .await
@@ -292,7 +359,8 @@ pub async fn add_member(
         .await?
         .ok_or_else(Team::not_found)?;
     let (user_id, email, name): (i64, String, Option<String>) = sqlx::query_as(
-        "SELECT id, email, name FROM users WHERE lower(email) = lower($1) AND status = 'active'          ORDER BY id LIMIT 1 FOR SHARE",
+        "SELECT id, email, name FROM users WHERE lower(email) = lower($1) AND status = 'active' \
+         ORDER BY id LIMIT 1 FOR SHARE",
     )
     .bind(email.trim())
     .fetch_optional(&mut *tx)

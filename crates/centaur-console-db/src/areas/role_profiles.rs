@@ -152,7 +152,7 @@ pub struct RoleRevisionPayload {
     pub created_at: time::PrimitiveDateTime,
 }
 
-#[derive(Clone, Debug, Default, sqlx::FromRow)]
+#[derive(Clone, Debug, Default, PartialEq, sqlx::FromRow)]
 struct SettingsRow {
     description: Option<String>,
     harness: Option<String>,
@@ -599,6 +599,13 @@ pub async fn create_role_skill(
     write: &RoleSkillDraft,
     actor: i64,
 ) -> Result<RoleOwnedSkillPayload> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE id = $1)")
+        .bind(role_id)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Err(model::Role::not_found().into());
+    }
     let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM role_skills WHERE role_id = $1")
         .bind(role_id)
         .fetch_one(pool)
@@ -615,6 +622,18 @@ pub async fn create_role_skill(
         .map_err(skill_write_error)?;
     let attach = async {
         let mut tx = pool.begin().await?;
+        lock_role(&mut tx, role_id).await?;
+        let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM role_skills WHERE role_id = $1")
+            .bind(role_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if usize::try_from(linked).unwrap_or(usize::MAX) >= ROLE_SKILLS_MAX {
+            let mut errors = FieldErrors::new();
+            errors.add_base(format!(
+                "This role already has the most skills it can hold ({ROLE_SKILLS_MAX})."
+            ));
+            return Err(errors.into());
+        }
         sqlx::query("UPDATE skills SET role_id = $2 WHERE id = $1")
             .bind(skill.id)
             .bind(role_id)
@@ -630,6 +649,11 @@ pub async fn create_role_skill(
         .bind(timestamp::now())
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE roles SET updated_at = $2 WHERE id = $1")
+            .bind(role_id)
+            .bind(timestamp::now())
+            .execute(&mut *tx)
+            .await?;
         record_revision(
             &mut tx,
             role_id,
@@ -666,6 +690,12 @@ pub async fn update_role_skill(
         .await
         .map_err(skill_write_error)?;
     let mut tx = pool.begin().await?;
+    lock_role(&mut tx, role_id).await?;
+    sqlx::query("UPDATE roles SET updated_at = $2 WHERE id = $1")
+        .bind(role_id)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?;
     record_revision(
         &mut tx,
         role_id,
@@ -843,7 +873,9 @@ pub async fn update_role_profile(
     }
     let current = settings_row(&mut tx, role_id).await?;
     let settings = merged_settings(&current, write)?;
-    save_settings(&mut tx, role_id, &settings, actor).await?;
+    if settings != current {
+        save_settings(&mut tx, role_id, &settings, actor).await?;
+    }
     if let Some(skills) = &write.skills {
         replace_skills(&mut tx, role_id, skills, actor).await?;
     }
@@ -893,7 +925,7 @@ async fn resolve_binding(conn: &mut PgConnection, write: &RoleBindingWrite) -> R
     if let Some(oid) = principal {
         let id = model::Principal::decode_oid(&oid);
         return sqlx::query_scalar(
-            "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR SHARE",
+            "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR NO KEY UPDATE",
         )
         .bind(id)
         .bind(SURFACE_KINDS)
@@ -904,7 +936,7 @@ async fn resolve_binding(conn: &mut PgConnection, write: &RoleBindingWrite) -> R
     let channel = channel.unwrap_or_default();
     let found: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
-         ORDER BY id LIMIT 2 FOR SHARE",
+         ORDER BY id LIMIT 2 FOR NO KEY UPDATE",
     )
     .bind(&channel)
     .fetch_all(conn)
@@ -1038,7 +1070,7 @@ pub async fn show_role_profile(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(model::Role::not_found)?;
-    let team = team_summary(&mut conn, row.team_id).await?;
+    let team = team_summary(&mut *conn, row.team_id).await?;
     let settings = settings_row(&mut conn, role_id).await?;
     let skills = linked_skills(&mut conn, role_id).await?;
     let bindings: Vec<BindingRow> = sqlx::query_as(

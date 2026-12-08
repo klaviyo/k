@@ -42,7 +42,7 @@ export function TeamForm({
       <FormErrorSummary error={submit.error} subject="Team" />
       <div className="space-y-1.5">
         <Label htmlFor="team-name">Name</Label>
-        <Input id="team-name" value={name} onChange={(event) => setName(event.target.value)} required />
+        <Input id="team-name" value={name} onChange={(event) => setName(event.target.value)} maxLength={120} required />
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="team-slug">Slug</Label>
@@ -50,7 +50,7 @@ export function TeamForm({
           id="team-slug"
           value={effectiveSlug}
           onChange={(event) => setSlug(event.target.value)}
-          pattern="[a-z0-9][a-z0-9\\-]{0,62}"
+          pattern={"[a-z0-9][a-z0-9\\-]{0,62}"}
           maxLength={63}
           className="font-mono"
           required
@@ -59,7 +59,7 @@ export function TeamForm({
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="team-description">Description</Label>
-        <Textarea id="team-description" value={description} onChange={(event) => setDescription(event.target.value)} />
+        <Textarea id="team-description" value={description} onChange={(event) => setDescription(event.target.value)} maxLength={2000} />
       </div>
       <div className="flex gap-2">
         <Button type="submit" disabled={submit.pending}>{team ? "Save team" : "Create team"}</Button>

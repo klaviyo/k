@@ -4,7 +4,6 @@ import { useSession } from "@/app/session";
 import { ErrorAlert } from "@/components/alerts";
 import { DataTable, type Column } from "@/components/data-table";
 import { PageHeader } from "@/components/page-header";
-import { RequireAccess } from "@/components/require-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { TeamBadge } from "@/features/teams/sections/TeamBadge";
@@ -70,11 +69,7 @@ const columns: Column<RoleProfile>[] = [
 ];
 
 export default function RoleProfilesListPage() {
-  return (
-    <RequireAccess allowed={(me) => me.user.status === "active"}>
-      <RoleProfilesList />
-    </RequireAccess>
-  );
+  return <RoleProfilesList />;
 }
 
 function RoleProfilesList() {
@@ -85,6 +80,7 @@ function RoleProfilesList() {
     <div className="space-y-6">
       <PageHeader
         title="Roles"
+        subtitle="Roles set how the agent works on bound surfaces: skills, model, repos, and shared secrets."
         actions={me.acting_admin && (
           <Button asChild>
             <Link to="/console/my-roles/new">New Role</Link>

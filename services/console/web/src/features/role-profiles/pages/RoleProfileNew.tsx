@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQueryClient } from "@tanstack/react-query";
 import { FormProvider, useForm } from "react-hook-form";
@@ -41,10 +42,20 @@ function RoleProfileNew() {
   const teams = useTeams();
   const queryClient = useQueryClient();
   const create = useSubmit((data: RoleProfileInput) => createRoleProfile(queryClient, data));
+  const requestedTeam = params.get("team");
   const form = useForm<Values>({
     resolver: zodResolver(schema),
-    defaultValues: { name: "", description: "", team_id: params.get("team") || "none" },
+    defaultValues: { name: "", description: "", team_id: requestedTeam || "none" },
   });
+
+  useEffect(() => {
+    if (!requestedTeam) return;
+    if (teams.isError) {
+      form.setValue("team_id", "none");
+    } else if (teams.data && !teams.data.some((team) => team.id === requestedTeam)) {
+      form.setValue("team_id", "none");
+    }
+  }, [form, requestedTeam, teams.data, teams.isError]);
 
   const submit = form.handleSubmit(async (values) => {
     try {
@@ -92,7 +103,7 @@ function RoleProfileNew() {
             </div>
           </FormSection>
           <div className="flex items-center gap-3">
-            <Button type="submit" disabled={form.formState.isSubmitting || teams.isPending || teams.isError}>
+            <Button type="submit" disabled={form.formState.isSubmitting || (Boolean(requestedTeam) && teams.isPending)}>
               Create role
             </Button>
             <Button asChild variant="secondary">

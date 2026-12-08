@@ -114,11 +114,7 @@ async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
     .bind(row.id)
     .fetch_all(pool)
     .await?;
-    let team = if row.team_id.is_some() {
-        team_summary(&mut *pool.acquire().await?, row.team_id).await?
-    } else {
-        None
-    };
+    let team = team_summary(pool, row.team_id).await?;
     Ok(RoleView {
         row,
         team,

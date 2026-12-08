@@ -46,7 +46,7 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
     let team = create_team(
         &pool,
         &TeamWrite {
-            name: Some(name.clone()),
+            name: Some(Some(name.clone())),
             ..TeamWrite::default()
         },
         *actor,
@@ -89,12 +89,25 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
         assert!(matches!(error, PrincipalError::Validation(errors) if !errors[field].is_empty()));
     }
 
+    for (patch, field) in [
+        (json!({ "name": null }), "name"),
+        (json!({ "slug": null }), "slug"),
+        (json!({ "name": "a".repeat(121) }), "name"),
+        (json!({ "description": "a".repeat(2001) }), "description"),
+    ] {
+        let error = update_team(&pool, id, &serde_json::from_value(patch).unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, PrincipalError::Validation(errors) if !errors[field].is_empty()));
+    }
+
     let updated = update_team(
         &pool,
         id,
         &TeamWrite {
-            name: Some(format!("Ops {unique}")),
-            description: Some(Some("Owns release roles".to_owned())),
+            name: Some(Some(format!("Ops {unique}"))),
+            description: Some(Some("  Owns release roles  ".to_owned())),
             ..TeamWrite::default()
         },
     )
@@ -102,6 +115,18 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
     .unwrap();
     assert_eq!(updated.team.slug, team.team.slug);
     assert_eq!(updated.description.as_deref(), Some("Owns release roles"));
+
+    let cleared = update_team(
+        &pool,
+        id,
+        &TeamWrite {
+            description: Some(Some("   ".to_owned())),
+            ..TeamWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared.description, None);
 
     assert!(add_member(&pool, id, pending_email, *actor).await.is_err());
     let added = add_member(&pool, id, &email.to_uppercase(), *actor)

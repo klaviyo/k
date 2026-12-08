@@ -25,7 +25,7 @@ const teams: FeatureModule = {
       to: "/console/teams",
       icon: Users,
       placement: "group",
-      order: 35,
+      order: 34,
       visible: (me) => me.nav.teams,
     },
   ],

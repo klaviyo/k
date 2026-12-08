@@ -450,6 +450,7 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
             .is_none()
     );
 
+    let before_edit = show_role_profile(&fx.pool, role, None).await.unwrap();
     // Editing goes through the role; a stale lock version is refused.
     let edit: RoleSkillDraft = serde_json::from_value(json!({
         "instructions": "Revert, then page the owner.",
@@ -461,14 +462,32 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
         .unwrap();
     assert_eq!(edited.instructions, "Revert, then page the owner.");
     assert_eq!(edited.name, name);
+    let after_edit = show_role_profile(&fx.pool, role, None).await.unwrap();
+    assert!(after_edit.updated_at >= before_edit.updated_at);
     let error = update_role_skill(&fx.pool, role, &skill.id, &edit, creator)
         .await
         .unwrap_err();
     assert!(matches!(error, PrincipalError::Validation(_)));
 
-    // Deleting the role hands the skill back to its author and preserves the
-    // existing history, including who deleted it.
-    delete_role_with_actor(&fx.pool, role, Some(creator))
+    // Unlinking a role-owned skill archives it while keeping other role-owned
+    // skills intact.
+    let kept_name = format!("keep-{}", fx.unique);
+    let kept = create_role_skill(
+        &fx.pool,
+        role,
+        &serde_json::from_value(json!({
+            "name": kept_name,
+            "description": "Kept until role delete.",
+            "instructions": "Stay attached.",
+        }))
+        .unwrap(),
+        creator,
+    )
+    .await
+    .unwrap();
+    let unlink: RoleProfileWrite =
+        serde_json::from_value(json!({ "skills": [{ "id": kept.id }] })).unwrap();
+    update_role_profile(&fx.pool, role, &unlink, creator)
         .await
         .unwrap();
     assert!(
@@ -477,19 +496,43 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
             .is_err()
     );
     assert!(
+        role_linked_skill(&fx.pool, channel_principal, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
         editable_skill(&fx.pool, creator, &skill.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Deleting the role hands remaining role-owned skills back to their author
+    // and preserves the existing history, including who deleted it and its name.
+    delete_role_with_actor(&fx.pool, role, Some(creator))
+        .await
+        .unwrap();
+    assert!(
+        show_role_skill(&mut fx.pool.acquire().await.unwrap(), role, &kept.id)
+            .await
+            .is_err()
+    );
+    assert!(
+        editable_skill(&fx.pool, creator, &kept.id)
             .await
             .unwrap()
             .is_some()
     );
     assert!(
-        role_linked_skill(&fx.pool, channel_principal, &name)
+        role_linked_skill(&fx.pool, channel_principal, &kept_name)
             .await
             .unwrap()
             .is_none()
     );
     let history = role_history(&fx.pool, role, 50).await.unwrap();
     assert_eq!(history[0].action, "deleted");
+    assert_eq!(history[0].detail["name"], json!("Checkout"));
     assert_eq!(
         history[0].actor_email.as_deref(),
         Some(fx.email("creator").as_str())

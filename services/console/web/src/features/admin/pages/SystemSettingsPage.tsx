@@ -186,7 +186,11 @@ function DefaultsForm() {
               )}
             />
           ) : (
-            <p className="text-sm text-muted-foreground">Create a role before configuring default role assignments.</p>
+            <p className="text-sm text-muted-foreground">
+              {settings.roles.length === 0
+                ? "Create a role before configuring default role assignments."
+                : "No unassigned roles available. Default roles cannot belong to a team."}
+            </p>
           )}
           {form.formState.errors.default_role_ids?.message && (
             <p className="mt-1 text-xs text-destructive">{form.formState.errors.default_role_ids.message}</p>

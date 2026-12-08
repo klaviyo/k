@@ -112,13 +112,9 @@ fn viewer(user: &ConsoleUser) -> Option<i64> {
     (!user.admin).then_some(user.id)
 }
 
-async fn visible_role(
-    pool: &sqlx::PgPool,
-    oid: &str,
-    user: &ConsoleUser,
-) -> Result<i64, ConsoleError> {
+async fn existing_role(pool: &sqlx::PgPool, oid: &str) -> Result<i64, ConsoleError> {
     let role_id = decode_role_id(oid)?;
-    if !role_is_visible(pool, role_id, viewer(user)).await? {
+    if !role_is_visible(pool, role_id, None).await? {
         return Err(RoleModel::not_found().into());
     }
     Ok(role_id)
@@ -169,7 +165,7 @@ async fn update_handler(
     ConsoleData(write): ConsoleData<RoleProfileWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = decode_role_id(&id)?;
     let role = update_role_profile(&pool, role_id, &write, user.id).await?;
     Ok(json_data(role))
 }
@@ -190,7 +186,7 @@ async fn create_skill_handler(
     ConsoleData(write): ConsoleData<RoleSkillDraft>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = decode_role_id(&id)?;
     let skill = create_role_skill(&pool, role_id, &write, user.id).await?;
     Ok(created_data(skill))
 }
@@ -215,7 +211,7 @@ async fn update_skill_handler(
     ConsoleData(write): ConsoleData<RoleSkillDraft>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = decode_role_id(&id)?;
     let skill = update_role_skill(&pool, role_id, &skill_id, &write, user.id).await?;
     Ok(json_data(skill))
 }
@@ -227,7 +223,7 @@ async fn add_binding_handler(
     ConsoleData(write): ConsoleData<RoleBindingWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = decode_role_id(&id)?;
     add_role_binding(&pool, role_id, &write, user.id).await?;
     Ok(created_data(show_role_profile(&pool, role_id, None).await?))
 }
@@ -238,7 +234,7 @@ async fn remove_binding_handler(
     Path((id, principal_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = decode_role_id(&id)?;
     remove_role_binding(&pool, role_id, &principal_id, user.id).await?;
     Ok(no_content())
 }
@@ -323,7 +319,7 @@ async fn add_grant_handler(
     ConsoleData(body): ConsoleData<RoleGrantBody>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = existing_role(&pool, &id).await?;
     let write = GrantWrite {
         role_id: Some(RoleModel::oid(role_id)),
         static_secret_id: Some(body.static_secret_id.clone()),
@@ -350,7 +346,7 @@ async fn remove_grant_handler(
     Path((id, grant_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = visible_role(&pool, &id, &user).await?;
+    let role_id = existing_role(&pool, &id).await?;
     let grant_not_found = || ConsoleError::not_found("Grant not found");
     let grant_row_id = GrantModel::decode_oid(&grant_id).ok_or_else(grant_not_found)?;
     // The grant has to belong to the role in the path.

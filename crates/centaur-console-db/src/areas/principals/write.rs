@@ -798,11 +798,12 @@ pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
 
 pub async fn delete_role_with_actor(pool: &PgPool, id: i64, actor: Option<i64>) -> Result<()> {
     let mut tx = pool.begin().await?;
-    sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(model::Role::not_found)?;
+    let (name, team_id): (Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT name, team_id FROM roles WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(model::Role::not_found)?;
     let affected = grantee_principals(&mut tx, None, Some(id)).await?;
     sqlx::query("DELETE FROM grants WHERE role_id = $1")
         .bind(id)
@@ -821,7 +822,10 @@ pub async fn delete_role_with_actor(pool: &PgPool, id: i64, actor: Option<i64>) 
         id,
         actor,
         "deleted",
-        serde_json::json!({}),
+        serde_json::json!({
+            "name": name,
+            "team_id": team_id.map(model::Team::oid),
+        }),
     )
     .await?;
     model::delete::<model::Role, _>(&mut *tx, id).await?;

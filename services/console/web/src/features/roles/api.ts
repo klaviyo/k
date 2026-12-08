@@ -14,8 +14,10 @@ export const roleKeys = createQueryKeys("roles");
 /** Root of the shared secrets-list keys (grant picker, assignable count). */
 const SECRETS_ROOT = sharedKeys.secrets().slice(0, 1);
 
-/** Root key of the principals slice, whose pages embed role data. */
+/** Root keys of sibling features that embed or list role records. */
 const PRINCIPALS_ROOT = ["principals"] as const;
+const ROLE_PROFILES_ROOT = ["role-profiles"] as const;
+const TEAMS_ROOT = ["teams"] as const;
 
 export interface Role {
   team: TeamSummary | null;
@@ -97,13 +99,22 @@ function refreshRoleGrants(queryClient: QueryClient, id: string) {
 
 export async function createRole(queryClient: QueryClient, data: RoleFormData) {
   const body = await api.post<DataEnvelope<Role>>(base, { data });
-  await queryClient.invalidateQueries({ queryKey: roleKeys.lists() });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: roleKeys.lists() }),
+    queryClient.invalidateQueries({ queryKey: ROLE_PROFILES_ROOT }),
+    queryClient.invalidateQueries({ queryKey: TEAMS_ROOT }),
+  ]);
   return body;
 }
 
 export async function updateRole(queryClient: QueryClient, id: string, data: RoleFormData) {
   const body = await api.patch<DataEnvelope<Role>>(`${base}/${id}`, { data });
-  await Promise.all([refreshRole(queryClient, id), queryClient.invalidateQueries({ queryKey: roleKeys.lists() })]);
+  await Promise.all([
+    refreshRole(queryClient, id),
+    queryClient.invalidateQueries({ queryKey: roleKeys.lists() }),
+    queryClient.invalidateQueries({ queryKey: ROLE_PROFILES_ROOT }),
+    queryClient.invalidateQueries({ queryKey: TEAMS_ROOT }),
+  ]);
   return body;
 }
 

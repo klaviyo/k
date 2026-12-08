@@ -3,7 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { toast } from "sonner";
 
-import { ErrorAlert } from "@/components/alerts";
+import { ErrorAlert, WarningAlert } from "@/components/alerts";
 import { AppLink } from "@/components/app-link";
 import { ControlTabs } from "@/components/control-tabs";
 import { CheckboxField, FieldShell, FormSection, SelectField } from "@/components/form/fields";
@@ -139,8 +139,16 @@ function DefaultsForm() {
 
         <FormSection title="Default Roles">
           <p className="mb-4 text-sm text-muted-foreground">
-            New principals with no preassigned roles receive the selected roles. Existing principals are unchanged.
+            Every principal receives the selected roles: new principals when they are created, and existing
+            principals when a role is selected here.
           </p>
+          <WarningAlert className="mb-4 max-w-2xl">
+            <p className="font-semibold">Assigning a new default role will not remove the old default role from existing principals.</p>
+            <p className="mt-1">
+              Principals that already hold a role you unselect keep it, along with its secrets and skills. Remove it
+              from each principal, or remove the secrets from the role, if they should lose that access.
+            </p>
+          </WarningAlert>
           {settings.roles.length > 0 ? (
             <Controller
               control={form.control}

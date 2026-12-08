@@ -343,6 +343,79 @@ pub trait SystemPromptSource: Send + Sync {
     async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         Ok(Vec::new())
     }
+
+    /// What the Console roles held by `principal_id` (a `prn_...` OID or
+    /// `foreign_id`) contribute to a session that runs as it: run settings
+    /// and skills. `None` when its roles carry neither.
+    async fn role_profile(&self, _principal_id: &str) -> Result<Option<RoleRunProfile>, String> {
+        Ok(None)
+    }
+}
+
+/// Run settings and skills a session takes from its principal's Console
+/// roles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleRunProfile {
+    /// The role the run settings came from, when one sets any.
+    pub role_id: Option<String>,
+    pub role_name: Option<String>,
+    /// A harness wire value; applies to new sessions only.
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub repos: Vec<String>,
+    pub skills: Vec<RoleRunSkill>,
+}
+
+/// One skill a role gives a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleRunSkill {
+    pub name: String,
+    pub description: String,
+    /// The skill's text, present when the role always applies it.
+    pub content: Option<String>,
+}
+
+impl RoleRunProfile {
+    /// The instructions a role adds to a session: its repos, the skills it
+    /// always applies in full, and the names of the others. `None` when the
+    /// role adds none.
+    pub fn instructions(&self) -> Option<String> {
+        let mut sections: Vec<String> = Vec::new();
+        if !self.repos.is_empty() {
+            sections.push(format!(
+                "Repositories this role works in: {}.",
+                self.repos.join(", ")
+            ));
+        }
+        for skill in &self.skills {
+            if let Some(content) = skill.content.as_deref().map(str::trim)
+                && !content.is_empty()
+            {
+                sections.push(format!("## {}\n\n{content}", skill.name));
+            }
+        }
+        let on_demand: Vec<String> = self
+            .skills
+            .iter()
+            .filter(|skill| skill.content.is_none())
+            .map(|skill| format!("- {}: {}", skill.name, skill.description.trim()))
+            .collect();
+        if !on_demand.is_empty() {
+            sections.push(format!(
+                "Console skills for this role, to read when a task calls for one:\n{}",
+                on_demand.join("\n")
+            ));
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        let heading = match self.role_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => format!("[Role: {name}]"),
+            _ => "[Role]".to_owned(),
+        };
+        Some(format!("{heading}\n\n{}", sections.join("\n\n")))
+    }
 }
 
 /// Runtime overrides configured for a named Slack bot in Console.

@@ -1,5 +1,5 @@
 //! Console's singleton system settings and the roles assigned by default to new
-//! principals. The default-role replacement runs in the same transaction as the
+//! principals (and, when a role becomes a default, to the existing ones). The default-role replacement runs in the same transaction as the
 //! settings write.
 
 use sqlx::PgPool;
@@ -7,6 +7,7 @@ use sqlx::postgres::PgConnection;
 use time::PrimitiveDateTime;
 
 use crate::Result;
+use crate::invalidate::{self, Scope};
 use crate::model::{ConsoleModel, SystemSetting as SystemSettingModel};
 use crate::write;
 
@@ -195,12 +196,27 @@ async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Re
     .bind(role_ids)
     .execute(&mut *connection)
     .await?;
-    sqlx::query(
+    let newly_default: Vec<i64> = sqlx::query_scalar(
         "UPDATE roles SET assign_by_default = true, updated_at = now() \
-         WHERE id = ANY($1) AND NOT assign_by_default",
+         WHERE id = ANY($1) AND NOT assign_by_default RETURNING id",
     )
     .bind(role_ids)
-    .execute(&mut *connection)
+    .fetch_all(&mut *connection)
     .await?;
+    // A default role is the baseline every principal has, so a role that
+    // becomes one also reaches the principals that already exist. A role that
+    // stops being one keeps its assignments: nothing records which of them
+    // were explicit.
+    for role_id in newly_default {
+        sqlx::query(
+            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+             SELECT id, $1, now(), now() FROM principals \
+             ON CONFLICT (principal_id, role_id) DO NOTHING",
+        )
+        .bind(role_id)
+        .execute(&mut *connection)
+        .await?;
+        invalidate::invalidate(&mut *connection, Scope::Role(role_id)).await?;
+    }
     Ok(())
 }

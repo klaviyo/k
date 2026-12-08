@@ -7,6 +7,7 @@ pub(crate) mod automation;
 pub(crate) mod bots;
 pub(crate) mod oauth;
 pub(crate) mod principals;
+pub(crate) mod role_profiles;
 pub(crate) mod secrets;
 
 use axum::Router;
@@ -16,6 +17,7 @@ use crate::{AppState, console::guard::GuardedRoutes};
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = principals::console(routes);
     let routes = bots::console(routes);
+    let routes = role_profiles::console(routes);
     let routes = secrets::console(routes);
     let routes = oauth::console(routes);
     let routes = admin::console(routes);

@@ -1,0 +1,19 @@
+services/console/web/src/features/role-profiles/pages/RoleProfileNew.tsx
+  s_2e52529ba235e4::t_eddaa47af6551a 1-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.7",
+  "base_commit_sha": "5b76acd580a3e94dd6fe8fde48dbc974abdbc334",
+  "prompts": {},
+  "sessions": {
+    "s_2e52529ba235e4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "47f1f7cf-30bc-4dd3-81b9-4679ff9b96f2",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Cody Patnaude <cody.patnaude@klaviyo.com>"
+    }
+  }
+}

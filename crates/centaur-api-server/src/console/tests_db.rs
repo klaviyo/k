@@ -2497,3 +2497,350 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
         S::NOT_FOUND
     );
 }
+
+async fn team_console_request(
+    app: &Router,
+    cookie: &str,
+    method: Method,
+    path: &str,
+    data: Value,
+    status: StatusCode,
+) -> Value {
+    let response = send(
+        app,
+        request(
+            method,
+            &format!("/api/v1/console{path}"),
+            &[
+                ("cookie", cookie),
+                origin(),
+                ("content-type", "application/json"),
+            ],
+            Body::from(json!({ "data": data }).to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), status, "{path}");
+    if status == StatusCode::NO_CONTENT {
+        Value::Null
+    } else {
+        json_body(response).await
+    }
+}
+
+#[tokio::test]
+async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let (member_id, member_email) = fixture.user("team-member", "active", false).await;
+    let (outsider_id, _) = fixture.user("team-outsider", "active", false).await;
+    let config = ConsoleSessionConfig::from_settings(
+        Some(SESSION_SECRET),
+        Some("https://console.example.test"),
+    )
+    .unwrap()
+    .unwrap();
+    let signed_in = |id| {
+        config
+            .cookie()
+            .set_cookie_header(&crate::console::session_cookie::ConsoleSession::signed_in(
+                id,
+            ))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let admin = signed_in(fixture.admin);
+    let member = signed_in(member_id);
+    let outsider = signed_in(outsider_id);
+    let call = async |cookie: &str, method, path: &str, data, status| {
+        team_console_request(&app, cookie, method, path, data, status).await
+    };
+
+    let team = call(
+        &admin,
+        Method::POST,
+        "/teams",
+        json!({ "name": fixture.name("team") }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let other_team = call(
+        &admin,
+        Method::POST,
+        "/teams",
+        json!({ "name": fixture.name("other-team") }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let team_id = team["data"]["id"].as_str().unwrap();
+    let team_path = format!("/teams/{team_id}");
+    let other_team_path = format!("/teams/{}", other_team["data"]["id"].as_str().unwrap());
+    let member_path = format!("{team_path}/members");
+    let roster_entry = call(
+        &admin,
+        Method::POST,
+        &member_path,
+        json!({ "email": member_email }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(roster_entry["data"]["user_id"], oid("usr", member_id));
+
+    for (cookie, expected) in [(&admin, true), (&member, true), (&outsider, false)] {
+        let me = call(cookie, Method::GET, "/me", Value::Null, StatusCode::OK).await;
+        assert_eq!(me["data"]["nav"]["teams"], expected);
+    }
+
+    let role = call(
+        &admin,
+        Method::POST,
+        "/role_profiles",
+        json!({ "name": fixture.name("owned-role"), "team_id": team_id }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let other_role = call(
+        &admin,
+        Method::POST,
+        "/role_profiles",
+        json!({ "name": fixture.name("unowned-role") }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let role_id = role["data"]["id"].as_str().unwrap();
+    let role_path = format!("/role_profiles/{role_id}");
+    let other_role_path = format!(
+        "/role_profiles/{}",
+        other_role["data"]["id"].as_str().unwrap()
+    );
+    let skill_path = format!("{role_path}/skills");
+    let skill = call(
+        &admin, Method::POST, &skill_path,
+        json!({ "name": fixture.name("skill"), "description": "Instructions for the team.", "instructions": "Check the release notes." }),
+        StatusCode::CREATED,
+    ).await;
+    let skill_id = skill["data"]["id"].as_str().unwrap();
+    let skill_detail_path = format!("{skill_path}/{skill_id}");
+    let grants_path = format!("{role_path}/grants");
+
+    let member_teams = call(&member, Method::GET, "/teams", Value::Null, StatusCode::OK).await;
+    assert_eq!(member_teams["data"].as_array().unwrap().len(), 1);
+    let team = call(
+        &member,
+        Method::GET,
+        &team_path,
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(team["data"]["members"][0]["email"], member_email);
+    assert_eq!(team["data"]["roles"][0]["id"], role_id);
+    assert_eq!(team["data"]["roles"][0]["skill_count"], 1);
+
+    let roles = call(
+        &member,
+        Method::GET,
+        "/role_profiles",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(roles["data"].as_array().unwrap().len(), 1);
+    assert_eq!(roles["data"][0]["id"], role_id);
+    let role = call(
+        &member,
+        Method::GET,
+        &role_path,
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(role["data"]["team"]["id"], team_id);
+    assert_eq!(role["data"]["bindings"], json!([]));
+    assert!(role["data"].get("members").is_none());
+    let control = call(
+        &admin,
+        Method::GET,
+        &format!("/roles/{role_id}"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(control["data"]["team"]["id"], team_id);
+    let skill = call(
+        &member,
+        Method::GET,
+        &skill_detail_path,
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(skill["data"]["instructions"], "Check the release notes.");
+    call(
+        &member,
+        Method::GET,
+        &grants_path,
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    call(
+        &member,
+        Method::GET,
+        &format!("{role_path}/history"),
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+
+    for (cookie, path) in [
+        (&member, other_team_path),
+        (&member, other_role_path.clone()),
+        (&member, format!("{other_role_path}/grants")),
+        (&member, format!("{other_role_path}/history")),
+        (&member, format!("{other_role_path}/skills/{skill_id}")),
+        (&outsider, team_path.clone()),
+        (&outsider, role_path.clone()),
+        (&outsider, skill_detail_path.clone()),
+    ] {
+        call(
+            cookie,
+            Method::GET,
+            &path,
+            Value::Null,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+
+    let roster_entry_path = format!("{member_path}/{}", oid("usr", member_id));
+    let bindings_path = format!("{role_path}/bindings");
+    let attachable_path = "/role_profiles/attachable_secrets";
+    for (method, path) in [
+        (Method::POST, "/teams".to_owned()),
+        (Method::PATCH, team_path.clone()),
+        (Method::DELETE, team_path.clone()),
+        (Method::POST, member_path),
+        (Method::DELETE, roster_entry_path.clone()),
+        (Method::POST, "/role_profiles".to_owned()),
+        (Method::PATCH, role_path.clone()),
+        (Method::DELETE, role_path.clone()),
+        (Method::POST, skill_path),
+        (Method::PATCH, skill_detail_path),
+        (Method::POST, bindings_path.clone()),
+        (Method::DELETE, format!("{bindings_path}/prn_invalid")),
+        (Method::POST, grants_path.clone()),
+        (Method::DELETE, format!("{grants_path}/grnt_invalid")),
+        (Method::GET, attachable_path.to_owned()),
+        (
+            Method::GET,
+            "/role_profiles/slack_channel_options".to_owned(),
+        ),
+    ] {
+        let error = call(&member, method, &path, json!({}), StatusCode::FORBIDDEN).await;
+        assert_eq!(
+            error["error"]["details"]["reason"], "admin_required",
+            "{path}"
+        );
+    }
+
+    let broker: i64 = sqlx::query_scalar(
+        "INSERT INTO broker_credentials (token_endpoint, created_at, updated_at) \
+         VALUES ('https://example.test/token', now(), now()) RETURNING id",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let mut secret_ids = Vec::new();
+    for (author, credential) in [
+        (fixture.admin, None),
+        (outsider_id, None),
+        (fixture.admin, Some(broker)),
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO static_secrets (created_by_id, broker_credential_id, created_at, updated_at) \
+             VALUES ($1, $2, now(), now()) RETURNING id",
+        )
+        .bind(author).bind(credential).fetch_one(&fixture.pool).await.unwrap();
+        secret_ids.push(oid("ssr", id));
+    }
+    let attachable = call(
+        &admin,
+        Method::GET,
+        attachable_path,
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    let ids: Vec<_> = attachable["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|secret| secret["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&secret_ids[0].as_str()));
+    assert!(ids.contains(&secret_ids[1].as_str()));
+    assert!(!ids.contains(&secret_ids[2].as_str()));
+
+    let blocked = call(
+        &admin,
+        Method::DELETE,
+        &team_path,
+        Value::Null,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(
+        blocked["error"]["details"]["base"],
+        json!(["reassign or delete this team's roles first"])
+    );
+    call(
+        &admin,
+        Method::DELETE,
+        &role_path,
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    call(
+        &member,
+        Method::GET,
+        &role_path,
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    call(
+        &admin,
+        Method::DELETE,
+        &roster_entry_path,
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    call(
+        &member,
+        Method::GET,
+        &team_path,
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let me = call(&member, Method::GET, "/me", Value::Null, StatusCode::OK).await;
+    assert_eq!(me["data"]["nav"]["teams"], false);
+    call(
+        &admin,
+        Method::DELETE,
+        &team_path,
+        Value::Null,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+}

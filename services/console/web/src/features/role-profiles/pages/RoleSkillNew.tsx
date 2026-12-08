@@ -13,7 +13,7 @@ import { RoleSkillForm } from "../sections/RoleSkillForm";
 export default function RoleSkillNewPage() {
   const { id = "" } = useParams();
   return (
-    <RequireAccess allowed={(me) => me.user.status === "active"}>
+    <RequireAccess allowed={(me) => me.acting_admin}>
       <Suspense fallback={null}>
         <RoleSkillNew id={id} />
       </Suspense>
@@ -35,7 +35,7 @@ function RoleSkillNew({ id }: { id: string }) {
       </div>
       <PageHeader
         title="New Skill"
-        subtitle={`This skill belongs to ${roleName}. Only people on the role can see or edit it, and it is not listed with the shared skills.`}
+        subtitle={`This skill belongs to ${roleName}. Team members can read it from the role.`}
       />
       <RoleSkillForm
         cancelTo={rolePath}

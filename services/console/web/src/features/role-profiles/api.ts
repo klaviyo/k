@@ -1,6 +1,8 @@
 import { useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 
 import type { SlackChannelLoader, SlackChannelOption } from "@/components/slack-channel-picker";
+import { roleKeys } from "@/features/roles/api";
+import { teamKeys, type TeamSummary } from "@/features/teams/api";
 import { api, type DataEnvelope } from "@/lib/api";
 import { createQueryKeys } from "@/lib/query-keys";
 
@@ -55,14 +57,13 @@ export interface RoleSkillInput {
   lock_version?: number;
 }
 
-export interface RoleMember {
+export interface RoleBinding {
   principal_id: string;
   foreign_id: string | null;
   name: string | null;
   kind: string;
   slack_channel_id: string | null;
   slack_channel_name: string | null;
-  user_email: string | null;
 }
 
 export interface RoleProfile {
@@ -70,15 +71,14 @@ export interface RoleProfile {
   foreign_id: string | null;
   name: string | null;
   assign_by_default: boolean;
-  /** Whether the role's members may edit it (otherwise only admins). */
-  member_managed: boolean;
+  team: TeamSummary | null;
   description: string | null;
   harness: string | null;
   model: string | null;
   reasoning_effort: string | null;
   repos: string[];
   skills: RoleSkill[];
-  members: RoleMember[];
+  bindings: RoleBinding[];
   created_by_email: string | null;
   created_at: string;
   updated_at: string;
@@ -86,6 +86,7 @@ export interface RoleProfile {
 
 export interface RoleProfileInput {
   name?: string;
+  team_id?: string | null;
   description?: string | null;
   harness?: string | null;
   model?: string | null;
@@ -94,8 +95,7 @@ export interface RoleProfileInput {
   skills?: { id: string; always_apply: boolean }[];
 }
 
-export interface RoleMemberInput {
-  email?: string;
+export interface RoleBindingInput {
   slack_channel_id?: string;
   principal_id?: string;
 }
@@ -158,9 +158,10 @@ export function useRoleGrants(id: string) {
   });
 }
 
-export function useAttachableSecrets() {
+export function useAttachableSecrets(enabled: boolean) {
   return useQuery({
     queryKey: [...roleProfileKeys.all, "attachable_secrets"],
+    enabled,
     queryFn: ({ signal }) =>
       api.get<DataEnvelope<AttachableSecret[]>>(`${base}/attachable_secrets`, undefined, signal),
     select: (body) => body.data,
@@ -180,18 +181,30 @@ function refresh(qc: QueryClient, id: string) {
   return Promise.all([
     qc.invalidateQueries({ queryKey: roleProfileKeys.detail(id) }),
     qc.invalidateQueries({ queryKey: roleProfileKeys.lists() }),
+    qc.invalidateQueries({ queryKey: teamKeys.all }),
+    qc.invalidateQueries({ queryKey: roleKeys.all }),
   ]);
 }
 
 export async function createRoleProfile(qc: QueryClient, data: RoleProfileInput): Promise<RoleProfile> {
   const body = await api.post<DataEnvelope<RoleProfile>>(base, { data });
-  await qc.invalidateQueries({ queryKey: roleProfileKeys.lists() });
+  await refresh(qc, body.data.id);
   return body.data;
 }
 
 export async function updateRoleProfile(qc: QueryClient, id: string, data: RoleProfileInput) {
   await api.patch<DataEnvelope<RoleProfile>>(`${base}/${id}`, { data });
   await refresh(qc, id);
+}
+
+export async function deleteRoleProfile(qc: QueryClient, id: string) {
+  await api.delete(`${base}/${id}`);
+  qc.removeQueries({ queryKey: roleProfileKeys.detail(id) });
+  await Promise.all([
+    qc.invalidateQueries({ queryKey: roleProfileKeys.lists() }),
+    qc.invalidateQueries({ queryKey: teamKeys.all }),
+    qc.invalidateQueries({ queryKey: roleKeys.all }),
+  ]);
 }
 
 export async function createRoleSkill(qc: QueryClient, roleId: string, data: RoleSkillInput) {
@@ -204,13 +217,13 @@ export async function updateRoleSkill(qc: QueryClient, roleId: string, skillId: 
   await refresh(qc, roleId);
 }
 
-export async function addRoleMember(qc: QueryClient, id: string, data: RoleMemberInput) {
-  await api.post<DataEnvelope<RoleProfile>>(`${base}/${id}/members`, { data });
+export async function addRoleBinding(qc: QueryClient, id: string, data: RoleBindingInput) {
+  await api.post<DataEnvelope<RoleProfile>>(`${base}/${id}/bindings`, { data });
   await refresh(qc, id);
 }
 
-export async function removeRoleMember(qc: QueryClient, id: string, principalId: string) {
-  await api.delete(`${base}/${id}/members/${principalId}`);
+export async function removeRoleBinding(qc: QueryClient, id: string, principalId: string) {
+  await api.delete(`${base}/${id}/bindings/${principalId}`);
   await refresh(qc, id);
 }
 
@@ -230,7 +243,7 @@ interface ChannelOptionsResponse {
 }
 
 /**
- * Channel search for the member picker: public channels plus private channels
+ * Channel search for the binding picker: public channels plus private channels
  * the caller's linked Slack account shares with the bot.
  */
 export const roleChannelLoader: SlackChannelLoader = async (query, signal) => {

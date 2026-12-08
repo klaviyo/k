@@ -1,11 +1,13 @@
 import { Link } from "react-router";
 
+import { useSession } from "@/app/session";
 import { ErrorAlert } from "@/components/alerts";
 import { DataTable, type Column } from "@/components/data-table";
 import { PageHeader } from "@/components/page-header";
 import { RequireAccess } from "@/components/require-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { TeamBadge } from "@/features/teams/sections/TeamBadge";
 import { errorMessage } from "@/lib/api";
 
 import { useRoleProfileList, type RoleProfile } from "../api";
@@ -49,21 +51,21 @@ const columns: Column<RoleProfile>[] = [
     cell: (role) => role.skills.length,
   },
   {
-    id: "members",
-    header: "Members",
+    id: "bindings",
+    header: "Bindings",
     className: "w-24 text-right tabular-nums",
-    cell: (role) => role.members.length,
+    cell: (role) => role.bindings.length,
+  },
+  {
+    id: "team",
+    header: "Team",
+    cell: (role) => role.team ? <TeamBadge team={role.team} /> : <span className="text-muted-foreground">—</span>,
   },
   {
     id: "default",
     header: <span className="sr-only">Default</span>,
     className: "w-24",
-    cell: (role) =>
-      role.assign_by_default ? (
-        <Badge variant="secondary">Default</Badge>
-      ) : role.member_managed ? null : (
-        <Badge variant="outline">Admin-managed</Badge>
-      ),
+    cell: (role) => role.assign_by_default && <Badge variant="secondary">Default</Badge>,
   },
 ];
 
@@ -77,28 +79,30 @@ export default function RoleProfilesListPage() {
 
 function RoleProfilesList() {
   const list = useRoleProfileList();
+  const me = useSession();
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Roles"
-        subtitle="A role sets how the agent works for a team: its skills, model, repos and shared secrets. Add a Slack channel to a role and the agent uses it there."
-        actions={
+        actions={me.acting_admin && (
           <Button asChild>
             <Link to="/console/my-roles/new">New Role</Link>
           </Button>
-        }
+        )}
       />
 
-      {list.isError && <ErrorAlert>{errorMessage(list.error)}</ErrorAlert>}
-
-      <DataTable
-        columns={columns}
-        rows={list.data ?? []}
-        rowKey={(role) => role.id}
-        loading={list.isLoading}
-        empty="You don't manage any roles yet. Create one, or ask a member of an existing role to add you."
-      />
+      {list.isError ? (
+        <ErrorAlert>{errorMessage(list.error)}</ErrorAlert>
+      ) : (
+        <DataTable
+          columns={columns}
+          rows={list.data ?? []}
+          rowKey={(role) => role.id}
+          loading={list.isLoading}
+          empty="No roles."
+        />
+      )}
     </div>
   );
 }

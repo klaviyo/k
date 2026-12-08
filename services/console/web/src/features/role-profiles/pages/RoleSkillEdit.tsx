@@ -13,7 +13,7 @@ import { RoleSkillForm } from "../sections/RoleSkillForm";
 export default function RoleSkillEditPage() {
   const { id = "", skillId = "" } = useParams();
   return (
-    <RequireAccess allowed={(me) => me.user.status === "active"}>
+    <RequireAccess allowed={(me) => me.acting_admin}>
       <Suspense fallback={null}>
         <RoleSkillEdit id={id} skillId={skillId} />
       </Suspense>

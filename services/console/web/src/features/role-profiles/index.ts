@@ -22,6 +22,10 @@ const roleProfiles: FeatureModule = {
       lazy: () => import("./pages/RoleSkillEdit").then((m) => ({ Component: m.default })),
     },
     {
+      path: "/console/my-roles/:id/skills/:skillId",
+      lazy: () => import("./pages/RoleSkillView").then((m) => ({ Component: m.default })),
+    },
+    {
       path: "/console/my-roles/:id",
       lazy: () => import("./pages/RoleProfileDetail").then((m) => ({ Component: m.default })),
     },
@@ -34,7 +38,7 @@ const roleProfiles: FeatureModule = {
       icon: UsersRound,
       placement: "group",
       order: 36,
-      visible: (me) => me.user.status === "active",
+      visible: (me) => me.nav.teams,
     },
   ],
 };

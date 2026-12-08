@@ -793,8 +793,16 @@ async fn upsert_role_once(
 }
 
 pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
+    delete_role_with_actor(pool, view.row.id, None).await
+}
+
+pub async fn delete_role_with_actor(pool: &PgPool, id: i64, actor: Option<i64>) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let id = view.row.id;
+    sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(model::Role::not_found)?;
     let affected = grantee_principals(&mut tx, None, Some(id)).await?;
     sqlx::query("DELETE FROM grants WHERE role_id = $1")
         .bind(id)
@@ -808,6 +816,14 @@ pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    crate::areas::role_profiles::record_revision(
+        &mut tx,
+        id,
+        actor,
+        "deleted",
+        serde_json::json!({}),
+    )
+    .await?;
     model::delete::<model::Role, _>(&mut *tx, id).await?;
     invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
     tx.commit().await?;

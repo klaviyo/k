@@ -5,6 +5,7 @@ import { BackLink } from "@/components/back-link";
 import { useDocumentTitle } from "@/components/page-header";
 import { RequireAccess } from "@/components/require-access";
 import { Button } from "@/components/ui/button";
+import { TeamBadge } from "@/features/teams/sections/TeamBadge";
 import { displayLabel } from "@/lib/format";
 
 import { useRole } from "../api";
@@ -39,6 +40,7 @@ function RoleDetail() {
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
           <span className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-xs text-foreground">{role.id}</span>
+          {role.team && <TeamBadge team={role.team} />}
           {role.foreign_id && (
             <>
               <span className="text-muted-foreground">·</span>

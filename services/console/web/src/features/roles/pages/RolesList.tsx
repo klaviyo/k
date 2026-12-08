@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/page-header";
 import { usePageParam } from "@/components/pagination";
 import { RequireAccess } from "@/components/require-access";
 import { Button } from "@/components/ui/button";
+import { TeamBadge } from "@/features/teams/sections/TeamBadge";
 import { errorMessage } from "@/lib/api";
 import { pluralize, truncateMiddle } from "@/lib/format";
 
@@ -44,6 +45,11 @@ const columns: Column<Role>[] = [
       ) : (
         <span className="text-muted-foreground">unnamed</span>
       ),
+  },
+  {
+    id: "team",
+    header: "Team",
+    cell: (role) => role.team ? <TeamBadge team={role.team} /> : <span className="text-muted-foreground">—</span>,
   },
   {
     id: "labels",

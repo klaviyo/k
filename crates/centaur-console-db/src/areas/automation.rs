@@ -2212,20 +2212,27 @@ pub async fn owned_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result
     .await
 }
 
-async fn find_skill(pool: &PgPool, scope: &str, id: i64) -> Result<Option<Skill>> {
+async fn find_skill<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    scope: &str,
+    id: i64,
+) -> Result<Option<Skill>> {
     let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
          WHERE {scope} AND skills.id = $1"
     )))
     .bind(id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows.into_iter().next())
 }
 
 /// The skill behind `id`, whatever its state.
-pub async fn skill_by_id(pool: &PgPool, id: i64) -> Result<Option<Skill>> {
-    find_skill(pool, "true", id).await
+pub async fn skill_by_id<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    id: i64,
+) -> Result<Option<Skill>> {
+    find_skill(executor, "true", id).await
 }
 
 /// Which skill access list a query reads or writes.

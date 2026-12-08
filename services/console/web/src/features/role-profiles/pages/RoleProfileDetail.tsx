@@ -1,6 +1,6 @@
 import { Suspense, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 
 import { ErrorAlert } from "@/components/alerts";
@@ -21,22 +21,25 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { useSession } from "@/app/session";
 import { useSkillList, type SkillSummary } from "@/features/skills/api";
+import { useTeams } from "@/features/teams/api";
+import { TeamBadge } from "@/features/teams/sections/TeamBadge";
 import { errorMessage } from "@/lib/api";
 
 import {
   ROLE_HARNESSES,
   ROLE_REASONING_LEVELS,
   addRoleGrant,
-  addRoleMember,
+  addRoleBinding,
+  deleteRoleProfile,
   removeRoleGrant,
-  removeRoleMember,
+  removeRoleBinding,
   roleChannelLoader,
   updateRoleProfile,
   useAttachableSecrets,
   useRoleGrants,
   useRoleHistory,
   useRoleProfile,
-  type RoleMember,
+  type RoleBinding,
   type RoleProfile,
   type RoleRevision,
 } from "../api";
@@ -56,6 +59,9 @@ export default function RoleProfileDetailPage() {
 
 function RoleProfileDetail({ id }: { id: string }) {
   const { data: role } = useRoleProfile(id);
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const { acting_admin: admin } = useSession();
   const [error, setError] = useState<string | null>(null);
 
   /** Runs one write and shows its failure above the sections. */
@@ -77,20 +83,24 @@ function RoleProfileDetail({ id }: { id: string }) {
       <BackLink to="/console/my-roles">Roles</BackLink>
       <PageHeader
         title={role.name || role.foreign_id || role.id}
-        subtitle={
-          role.assign_by_default
-            ? "Default role: every principal has it, and only admins can change it."
-            : role.member_managed
-              ? `Created by ${role.created_by_email ?? "a removed user"}. Anyone added to this role can edit it.`
-              : "Admin-managed role: holding it does not allow editing it."
-        }
+        subtitle={role.team ? <TeamBadge team={role.team} /> : role.assign_by_default ? "Default role" : undefined}
+        actions={admin && (
+          <ConfirmDialog
+            trigger={<Button variant="destructive">Delete role</Button>}
+            title={`Delete ${role.name || role.foreign_id || role.id}?`}
+            description="This removes the role's bindings and grants. Skills owned by the role return to their authors."
+            confirmLabel="Delete role"
+            onConfirm={async () => {
+              if (await run(() => deleteRoleProfile(qc, id), "Role deleted.")) navigate("/console/my-roles");
+            }}
+          />
+        )}
       />
       {error && <ErrorAlert>{error}</ErrorAlert>}
-      <SettingsSection key={role.updated_at} role={role} run={run} />
-      <SkillsSection role={role} run={run} />
-      <MembersSection role={role} run={run} />
-      <BindingsSection role={role} run={run} />
-      <SecretsSection role={role} run={run} />
+      {admin ? <SettingsSection key={role.updated_at} role={role} run={run} /> : <ReadOnlySettings role={role} />}
+      <SkillsSection role={role} run={run} admin={admin} />
+      <BindingsSection role={role} run={run} admin={admin} />
+      <SecretsSection role={role} run={run} admin={admin} />
       <HistorySection id={role.id} />
     </div>
   );
@@ -98,8 +108,33 @@ function RoleProfileDetail({ id }: { id: string }) {
 
 type Run = (action: () => Promise<unknown>, done?: string) => Promise<boolean>;
 
+function ReadOnlySettings({ role }: { role: RoleProfile }) {
+  const settings = [
+    ["Description", role.description || "—"],
+    ["Harness", role.harness || "Default"],
+    ["Model", role.model || "Default"],
+    ["Reasoning effort", role.reasoning_effort || "Default"],
+    ["Repositories", role.repos.join("\n") || "—"],
+  ];
+  return (
+    <Card className="space-y-4 p-6">
+      <h2 className="text-base font-semibold">Settings</h2>
+      <dl className="grid gap-4 sm:grid-cols-2">
+        {settings.map(([label, value]) => (
+          <div key={label} className="space-y-1">
+            <dt className="text-sm font-medium">{label}</dt>
+            <dd className="break-words whitespace-pre-wrap text-sm text-muted-foreground">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </Card>
+  );
+}
+
 function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
   const qc = useQueryClient();
+  const teams = useTeams();
+  const [team, setTeam] = useState(role.team?.id ?? DEFAULT_OPTION);
   const [name, setName] = useState(role.name ?? "");
   const [description, setDescription] = useState(role.description ?? "");
   const [harness, setHarness] = useState<string | null>(role.harness);
@@ -115,6 +150,7 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
       () =>
         updateRoleProfile(qc, role.id, {
           name,
+          team_id: team === DEFAULT_OPTION ? null : team,
           description: description.trim() || null,
           harness,
           model: model.trim() || null,
@@ -133,6 +169,7 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
     <Card className="p-6">
       <form onSubmit={onSave} className="space-y-4">
         <h2 className="text-base font-semibold">Settings</h2>
+        {teams.isError && <ErrorAlert>{errorMessage(teams.error)}</ErrorAlert>}
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-1.5">
             <Label htmlFor="role-name">Name</Label>
@@ -141,6 +178,19 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
           <div className="space-y-1.5">
             <Label htmlFor="role-description">Description</Label>
             <Input id="role-description" value={description} onChange={(e) => setDescription(e.target.value)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="role-team">Team</Label>
+            <Select value={team} onValueChange={setTeam} disabled={role.assign_by_default || teams.isPending || teams.isError}>
+              <SelectTrigger id="role-team" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value={DEFAULT_OPTION}>None (Admin-only)</SelectItem>
+                {(teams.data ?? []).map((option) => (
+                  <SelectItem key={option.id} value={option.id}>{option.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {role.assign_by_default && <p className="text-xs text-muted-foreground">Default roles cannot belong to a team.</p>}
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="role-harness">Harness</Label>
@@ -212,12 +262,12 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
 const ALWAYS_APPLY_HINT =
   "Always apply: the agent gets the skill's full text at the start of every thread. Otherwise it sees only the name and description, and opens the skill when a task calls for it.";
 
-function SkillsSection({ role, run }: { role: RoleProfile; run: Run }) {
+function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
   const qc = useQueryClient();
   const session = useSession();
   const [importing, setImporting] = useState(false);
   const skillPath = (skill: RoleProfile["skills"][number]) =>
-    skill.owned ? `/console/my-roles/${role.id}/skills/${skill.id}/edit` : `/console/skills/${skill.id}`;
+    skill.owned ? `/console/my-roles/${role.id}/skills/${skill.id}` : `/console/skills/${skill.id}`;
 
   function save(skills: { id: string; always_apply: boolean }[]) {
     return run(() => updateRoleProfile(qc, role.id, { skills }));
@@ -230,29 +280,30 @@ function SkillsSection({ role, run }: { role: RoleProfile; run: Run }) {
         <div>
           <h2 className="text-base font-semibold">Skills</h2>
           <p className="text-sm text-muted-foreground">
-            What the agent knows how to do on this role. A skill created here belongs to the role; an imported
-            one is shared with the rest of the Console.
+            Skills available to the agent when it uses this role.
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <Button type="button" variant="outline" onClick={() => setImporting(true)}>
-            Import skill
-          </Button>
-          <Button asChild>
-            <Link to={`/console/my-roles/${role.id}/skills/new`}>New skill</Link>
-          </Button>
-        </div>
+        {admin && (
+          <div className="flex shrink-0 items-center gap-2">
+            <Button type="button" variant="outline" onClick={() => setImporting(true)}>
+              Import skill
+            </Button>
+            <Button asChild>
+              <Link to={`/console/my-roles/${role.id}/skills/new`}>New skill</Link>
+            </Button>
+          </div>
+        )}
       </div>
-      <p className="text-xs text-muted-foreground">{ALWAYS_APPLY_HINT}</p>
+      {admin && <p className="text-xs text-muted-foreground">{ALWAYS_APPLY_HINT}</p>}
       {role.skills.length === 0 ? (
         <p className="text-sm text-muted-foreground">No skills yet.</p>
       ) : (
         <ul className="divide-y rounded-md border">
           {role.skills.map((skill) => (
-            <li key={skill.id} className="flex items-center gap-3 px-3 py-2">
+            <li key={skill.id} className="flex flex-wrap items-center gap-3 px-3 py-2">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-sm font-medium">
-                  {skill.owned || session.nav.skills ? (
+                  {skill.owned || (session.nav.skills && (admin || skill.visibility === "shared")) ? (
                     <Link to={skillPath(skill)} className="text-primary hover:underline">
                       {skill.name}
                     </Link>
@@ -265,23 +316,25 @@ function SkillsSection({ role, run }: { role: RoleProfile; run: Run }) {
                 </div>
                 <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
               </div>
-              <label className="flex items-center gap-2 text-xs whitespace-nowrap" title={ALWAYS_APPLY_HINT}>
-                <Checkbox
-                  checked={skill.always_apply}
-                  onCheckedChange={(checked) =>
-                    save(
-                      current.map((item) =>
-                        item.id === skill.id ? { ...item, always_apply: checked === true } : item,
-                      ),
-                    )
-                  }
-                />
-                Always apply
-              </label>
-              {skill.owned ? (
+              {admin ? (
+                <label className="flex items-center gap-2 text-xs whitespace-nowrap" title={ALWAYS_APPLY_HINT}>
+                  <Checkbox
+                    checked={skill.always_apply}
+                    onCheckedChange={(checked) =>
+                      save(
+                        current.map((item) =>
+                          item.id === skill.id ? { ...item, always_apply: checked === true } : item,
+                        ),
+                      )
+                    }
+                  />
+                  Always apply
+                </label>
+              ) : skill.always_apply && <Badge variant="outline">Always apply</Badge>}
+              {admin && (skill.owned ? (
                 <>
                   <Button asChild variant="ghost" size="sm">
-                    <Link to={skillPath(skill)}>Edit</Link>
+                    <Link to={`${skillPath(skill)}/edit`}>Edit</Link>
                   </Button>
                   <ConfirmDialog
                     trigger={
@@ -290,7 +343,7 @@ function SkillsSection({ role, run }: { role: RoleProfile; run: Run }) {
                       </Button>
                     }
                     title={`Delete ${skill.name}?`}
-                    description="This skill belongs to the role, so removing it deletes it."
+                    description="This archives the skill and removes it from the role."
                     confirmLabel="Delete skill"
                     onConfirm={async () => {
                       await save(current.filter((item) => item.id !== skill.id));
@@ -306,17 +359,19 @@ function SkillsSection({ role, run }: { role: RoleProfile; run: Run }) {
                 >
                   Remove
                 </Button>
-              )}
+              ))}
             </li>
           ))}
         </ul>
       )}
-      <ImportSkillSheet
-        open={importing}
-        onOpenChange={setImporting}
-        linked={role.skills.map((skill) => skill.id)}
-        onImport={(skill) => save([...current, { id: skill.id, always_apply: false }])}
-      />
+      {admin && (
+        <ImportSkillSheet
+          open={importing}
+          onOpenChange={setImporting}
+          linked={role.skills.map((skill) => skill.id)}
+          onImport={(skill) => save([...current, { id: skill.id, always_apply: false }])}
+        />
+      )}
     </Card>
   );
 }
@@ -369,27 +424,29 @@ function ImportSkillSheet({
             autoFocus
           />
           {candidates.isError && <ErrorAlert>{errorMessage(candidates.error)}</ErrorAlert>}
-          <ul className="min-h-0 flex-1 divide-y overflow-y-auto rounded-md border">
-            {results.map((skill) => (
-              <li key={skill.id} className="flex items-center gap-3 px-3 py-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-sm">
-                    {skill.name}
-                    {skill.visibility === "private" && <Badge variant="outline">Private</Badge>}
+          {!candidates.isError && (
+            <ul className="min-h-0 flex-1 divide-y overflow-y-auto rounded-md border">
+              {results.map((skill) => (
+                <li key={skill.id} className="flex items-center gap-3 px-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-sm">
+                      {skill.name}
+                      {skill.visibility === "private" && <Badge variant="outline">Private</Badge>}
+                    </div>
+                    <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
                   </div>
-                  <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
-                </div>
-                <Button type="button" variant="outline" size="sm" onClick={() => onImport(skill)}>
-                  Import
-                </Button>
-              </li>
-            ))}
-            {!candidates.isLoading && results.length === 0 && (
-              <li className="px-3 py-2 text-sm text-muted-foreground">
-                {query.trim() ? "No matching skills." : "No more skills to import."}
-              </li>
-            )}
-          </ul>
+                  <Button type="button" variant="outline" size="sm" onClick={() => onImport(skill)}>
+                    Import
+                  </Button>
+                </li>
+              ))}
+              {!candidates.isLoading && results.length === 0 && (
+                <li className="px-3 py-2 text-sm text-muted-foreground">
+                  {query.trim() ? "No matching skills." : "No more skills to import."}
+                </li>
+              )}
+            </ul>
+          )}
         </div>
       </SheetContent>
     </Sheet>
@@ -407,16 +464,7 @@ const BINDING_KINDS: Record<string, string> = {
   linear_issue: "Linear issue",
 };
 
-function isBinding(kind: string): boolean {
-  return kind in BINDING_KINDS;
-}
-
-function memberLabel(member: RoleMember): string {
-  if (member.user_email) return member.user_email;
-  return member.name || member.foreign_id || member.principal_id;
-}
-
-function bindingLabel(binding: RoleMember): string {
+function bindingLabel(binding: RoleBinding): string {
   if (binding.slack_channel_id) {
     return binding.slack_channel_name
       ? `#${binding.slack_channel_name} (${binding.slack_channel_id})`
@@ -425,198 +473,131 @@ function bindingLabel(binding: RoleMember): string {
   return binding.name || binding.foreign_id || binding.principal_id;
 }
 
-function PrincipalList({
-  role,
-  run,
-  rows,
-  label,
-  badge,
-  empty,
-}: {
-  role: RoleProfile;
-  run: Run;
-  rows: RoleMember[];
-  label: (row: RoleMember) => string;
-  badge: (row: RoleMember) => string;
-  empty: string;
-}) {
-  const qc = useQueryClient();
-  return (
-    <ul className="divide-y rounded-md border">
-      {rows.map((row) => (
-        <li key={row.principal_id} className="flex items-center gap-3 px-3 py-2 text-sm">
-          <span className="min-w-0 flex-1 truncate">{label(row)}</span>
-          <Badge variant="outline" className="text-[11px]">
-            {badge(row)}
-          </Badge>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => run(() => removeRoleMember(qc, role.id, row.principal_id))}
-          >
-            Remove
-          </Button>
-        </li>
-      ))}
-      {rows.length === 0 && <li className="px-3 py-2 text-sm text-muted-foreground">{empty}</li>}
-    </ul>
-  );
-}
-
-function MembersSection({ role, run }: { role: RoleProfile; run: Run }) {
-  const qc = useQueryClient();
-  const [email, setEmail] = useState("");
-  const people = role.members.filter((member) => !isBinding(member.kind));
-
-  return (
-    <Card className="space-y-4 p-6">
-      <div>
-        <h2 className="text-base font-semibold">Members</h2>
-        <p className="text-sm text-muted-foreground">
-          People who can use this role and edit it. The agent works with the role's settings, skills and secrets
-          when a member asks it for something.
-        </p>
-      </div>
-      <PrincipalList
-        role={role}
-        run={run}
-        rows={people}
-        label={memberLabel}
-        badge={(member) => member.kind}
-        empty="No members."
-      />
-      <form
-        className="flex max-w-md items-center gap-2"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (await run(() => addRoleMember(qc, role.id, { email: email.trim() }))) setEmail("");
-        }}
-      >
-        <Input
-          type="email"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          placeholder="teammate@example.com"
-          aria-label="Person's email"
-        />
-        <Button type="submit" variant="outline" disabled={!email.trim()}>
-          Add person
-        </Button>
-      </form>
-    </Card>
-  );
-}
-
-function BindingsSection({ role, run }: { role: RoleProfile; run: Run }) {
+function BindingsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
   const qc = useQueryClient();
   const [channel, setChannel] = useState("");
   const [channelPickerKey, setChannelPickerKey] = useState(0);
-  const bindings = role.members.filter((member) => isBinding(member.kind));
 
   return (
     <Card className="space-y-4 p-6">
       <div>
         <h2 className="text-base font-semibold">Bindings</h2>
         <p className="text-sm text-muted-foreground">
-          Places where the agent uses this role, whoever is asking. A binding gives nobody the right to edit the
-          role.
+          Places where the agent uses this role.
         </p>
       </div>
-      <PrincipalList
-        role={role}
-        run={run}
-        rows={bindings}
-        label={bindingLabel}
-        badge={(binding) => BINDING_KINDS[binding.kind] ?? binding.kind}
-        empty="Not bound anywhere."
-      />
-      <form
-        className="flex max-w-md items-start gap-2"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (await run(() => addRoleMember(qc, role.id, { slack_channel_id: channel.trim() }))) {
-            setChannel("");
-            setChannelPickerKey((key) => key + 1);
-          }
-        }}
-      >
-        <div className="min-w-0 flex-1">
-          <SlackChannelPicker
-            key={channelPickerKey}
-            loadOptions={roleChannelLoader}
-            value=""
-            onChange={setChannel}
-            pattern={SLACK_CHANNEL_PATTERN}
-            placeholder="Search Slack channels or enter an ID"
-            aria-label="Slack channel"
-          />
-        </div>
-        <Button type="submit" variant="outline" disabled={!channel.trim()}>
-          Bind channel
-        </Button>
-      </form>
+      {role.bindings.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No bindings.</p>
+      ) : (
+        <ul className="divide-y rounded-md border">
+          {role.bindings.map((binding) => (
+            <li key={binding.principal_id} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1 break-words">{bindingLabel(binding)}</span>
+              <Badge variant="outline">{BINDING_KINDS[binding.kind] ?? binding.kind}</Badge>
+              {admin && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => run(() => removeRoleBinding(qc, role.id, binding.principal_id))}
+                >
+                  Remove
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {admin && (
+        <form
+          className="flex max-w-md items-start gap-2"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (await run(() => addRoleBinding(qc, role.id, { slack_channel_id: channel.trim() }))) {
+              setChannel("");
+              setChannelPickerKey((key) => key + 1);
+            }
+          }}
+        >
+          <div className="min-w-0 flex-1">
+            <SlackChannelPicker
+              key={channelPickerKey}
+              loadOptions={roleChannelLoader}
+              value=""
+              onChange={setChannel}
+              pattern={SLACK_CHANNEL_PATTERN}
+              placeholder="Search Slack channels or enter an ID"
+              aria-label="Slack channel"
+            />
+          </div>
+          <Button type="submit" variant="outline" disabled={!channel.trim()}>
+            Bind channel
+          </Button>
+        </form>
+      )}
     </Card>
   );
 }
 
-function SecretsSection({ role, run }: { role: RoleProfile; run: Run }) {
+function SecretsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
   const qc = useQueryClient();
-  const me = useSession();
   const grants = useRoleGrants(role.id);
-  const attachable = useAttachableSecrets();
+  const attachable = useAttachableSecrets(admin);
   const granted = new Set((grants.data ?? []).map((grant) => grant.grantable?.id));
   const options = (attachable.data ?? []).filter((secret) => !granted.has(secret.id));
   const [selected, setSelected] = useState("");
 
   return (
     <Card className="space-y-4 p-6">
-      <div>
-        <h2 className="text-base font-semibold">Secrets</h2>
-        <p className="text-sm text-muted-foreground">
-          Every member, and everyone in a bound channel, can use a secret attached here through the agent.
-          {!me.acting_admin && " You can attach secrets you created."}
-        </p>
-      </div>
-      <ul className="divide-y rounded-md border">
-        {(grants.data ?? []).map((grant) => (
-          <li key={grant.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-            <span className="min-w-0 flex-1 truncate">
-              {grant.grantable?.name || grant.grantable?.foreign_id || grant.grantable?.id || grant.id}
-            </span>
-            {grant.grantable && <Badge variant="outline">{grant.grantable.kind_label}</Badge>}
-            <Button type="button" variant="ghost" size="sm" onClick={() => run(() => removeRoleGrant(qc, role.id, grant.id))}>
-              Remove
-            </Button>
-          </li>
-        ))}
-        {(grants.data ?? []).length === 0 && (
-          <li className="px-3 py-2 text-sm text-muted-foreground">No secrets attached.</li>
-        )}
-      </ul>
-      <form
-        className="flex max-w-md items-center gap-2"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (await run(() => addRoleGrant(qc, role.id, selected))) setSelected("");
-        }}
-      >
-        <Select value={selected} onValueChange={setSelected} disabled={options.length === 0}>
-          <SelectTrigger className="w-full" aria-label="Secret to attach">
-            <SelectValue placeholder={options.length === 0 ? "No secrets of yours to attach" : "Choose a secret"} />
-          </SelectTrigger>
-          <SelectContent>
-            {options.map((secret) => (
-              <SelectItem key={secret.id} value={secret.id}>
-                {secret.name || secret.id}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button type="submit" variant="outline" disabled={!selected}>
-          Attach
-        </Button>
-      </form>
+      <h2 className="text-base font-semibold">Secrets</h2>
+      {grants.isError ? (
+        <ErrorAlert>{errorMessage(grants.error)}</ErrorAlert>
+      ) : grants.isPending ? (
+        <p className="text-sm text-muted-foreground">Loading secrets...</p>
+      ) : (
+        <ul className="divide-y rounded-md border">
+          {(grants.data ?? []).map((grant) => (
+            <li key={grant.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1 truncate">
+                {grant.grantable?.name || grant.grantable?.foreign_id || grant.grantable?.id || grant.id}
+              </span>
+              {grant.grantable && <Badge variant="outline">{grant.grantable.kind_label}</Badge>}
+              {admin && <Button type="button" variant="ghost" size="sm" onClick={() => run(() => removeRoleGrant(qc, role.id, grant.id))}>
+                Remove
+              </Button>}
+            </li>
+          ))}
+          {(grants.data ?? []).length === 0 && (
+            <li className="px-3 py-2 text-sm text-muted-foreground">No secrets attached.</li>
+          )}
+        </ul>
+      )}
+      {admin && attachable.isError && <ErrorAlert>{errorMessage(attachable.error)}</ErrorAlert>}
+      {admin && attachable.isSuccess && (
+        <form
+          className="flex max-w-md items-center gap-2"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (await run(() => addRoleGrant(qc, role.id, selected))) setSelected("");
+          }}
+        >
+          <Select value={selected} onValueChange={setSelected} disabled={options.length === 0}>
+            <SelectTrigger className="w-full" aria-label="Secret to attach">
+              <SelectValue placeholder={options.length === 0 ? "No secrets to attach" : "Choose a secret"} />
+            </SelectTrigger>
+            <SelectContent>
+              {options.map((secret) => (
+                <SelectItem key={secret.id} value={secret.id}>
+                  {secret.name || secret.id}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button type="submit" variant="outline" disabled={!selected}>
+            Attach
+          </Button>
+        </form>
+      )}
     </Card>
   );
 }
@@ -626,6 +607,8 @@ const ACTION_LABELS: Record<string, string> = {
   updated: "Changed",
   skill_created: "Created skill",
   skill_updated: "Edited skill",
+  binding_added: "Added binding",
+  binding_removed: "Removed binding",
   member_added: "Added member",
   member_removed: "Removed member",
   grant_added: "Attached secret",
@@ -634,7 +617,7 @@ const ACTION_LABELS: Record<string, string> = {
 
 function revisionSummary(entry: RoleRevision): string {
   const detail = entry.detail;
-  const binding = typeof detail.kind === "string" && isBinding(detail.kind);
+  const binding = typeof detail.kind === "string" && detail.kind in BINDING_KINDS;
   const label =
     binding && entry.action === "member_added"
       ? "Added binding"
@@ -655,15 +638,17 @@ function HistorySection({ id }: { id: string }) {
     <Card className="space-y-4 p-6">
       <h2 className="text-base font-semibold">History</h2>
       {history.isError && <ErrorAlert>{errorMessage(history.error)}</ErrorAlert>}
-      <ul className="divide-y rounded-md border">
-        {(history.data ?? []).map((entry) => (
-          <li key={entry.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-            <span className="min-w-0 flex-1 truncate">{revisionSummary(entry)}</span>
-            <span className="text-xs text-muted-foreground">{entry.actor_email ?? "system"}</span>
-            <LocalTime value={entry.created_at} className="text-xs text-muted-foreground" />
-          </li>
-        ))}
-      </ul>
+      {!history.isError && (
+        <ul className="divide-y rounded-md border">
+          {(history.data ?? []).map((entry) => (
+            <li key={entry.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1 truncate">{revisionSummary(entry)}</span>
+              <span className="text-xs text-muted-foreground">{entry.actor_email ?? "system"}</span>
+              <LocalTime value={entry.created_at} className="text-xs text-muted-foreground" />
+            </li>
+          ))}
+        </ul>
+      )}
     </Card>
   );
 }

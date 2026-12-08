@@ -7,6 +7,8 @@ import { api, type DataEnvelope, type ListEnvelope } from "@/lib/api";
 import { createQueryKeys, sharedKeys } from "@/lib/query-keys";
 import { grantKey, type GrantableSummary } from "@/lib/secret-kinds";
 
+import type { TeamSummary } from "@/features/teams/api";
+
 export const roleKeys = createQueryKeys("roles");
 
 /** Root of the shared secrets-list keys (grant picker, assignable count). */
@@ -16,6 +18,7 @@ const SECRETS_ROOT = sharedKeys.secrets().slice(0, 1);
 const PRINCIPALS_ROOT = ["principals"] as const;
 
 export interface Role {
+  team: TeamSummary | null;
   id: string;
   foreign_id: string | null;
   name: string | null;

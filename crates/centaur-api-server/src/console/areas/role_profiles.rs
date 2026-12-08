@@ -1,17 +1,10 @@
-//! Console area: role profiles. A role's run settings, linked skills,
-//! members, grants, and history, managed by the people who hold the role as
-//! well as by admins.
-//!
-//! Every route is open to any active Console user; each handler then checks
-//! that the caller may manage the role it names. A role the caller may not
-//! manage renders the same 404 as one that does not exist. A role assigned by
-//! default is managed by admins only.
+//! Console role profiles, runtime bindings, secret grants, and history.
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::Method,
     response::{IntoResponse, Response},
-    routing::{delete, get},
+    routing::{delete, get, post},
 };
 use centaur_console_db::{
     ConsoleUser,
@@ -21,13 +14,15 @@ use centaur_console_db::{
             slack_policy_for_user,
         },
         principals::{
-            GrantWrite, Grantee, console_grant_payload, create_grant, destroy_grant, list_grants,
+            GrantWrite, Grantee, console_grant_payload, console_grant_payload_in, create_grant,
+            delete_role_with_actor, destroy_grant, list_grants,
         },
         role_profiles::{
-            RoleMemberWrite, RoleProfileWrite, RoleSkillDraft, add_role_member, attachable_secrets,
-            can_edit_role, create_role_profile, create_role_skill, manageable_role_ids,
-            owns_static_secret, record_revision_on, remove_role_member, role_history,
+            RoleBindingWrite, RoleProfileWrite, RoleSkillDraft, add_role_binding,
+            attachable_secrets, create_role_profile, create_role_skill, read_role,
+            record_revision_on, remove_role_binding, role_history, role_is_visible,
             show_role_profile, show_role_skill, update_role_profile, update_role_skill,
+            visible_role_ids,
         },
     },
     model::{ConsoleModel, Grant as GrantModel, Role as RoleModel},
@@ -35,8 +30,10 @@ use centaur_console_db::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::pool;
 use crate::{
     AppState,
+    auth::Capability::{ConsoleAdmin, ConsoleUser as ConsoleUserAccess},
     console::{
         guard::GuardedRoutes,
         http::{ConsoleError, created_data, json_data, no_content},
@@ -47,79 +44,84 @@ use crate::{
 /// Routes under `/api/v1/console` (paths relative to that prefix).
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     routes
-        .console_user("/role_profiles", get(list_handler).post(create_handler))
-        .console_user(
+        .methods(
+            "/role_profiles",
+            get(list_handler).post(create_handler),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::POST, ConsoleAdmin),
+            ],
+        )
+        .console_admin(
             "/role_profiles/attachable_secrets",
             get(attachable_secrets_handler),
         )
-        .console_user(
+        .console_admin(
             "/role_profiles/slack_channel_options",
             get(slack_channel_options_handler),
         )
-        .console_user(
+        .methods(
             "/role_profiles/{id}",
-            get(show_handler).patch(update_handler),
+            get(show_handler)
+                .patch(update_handler)
+                .delete(delete_handler),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::PATCH, ConsoleAdmin),
+                (Method::DELETE, ConsoleAdmin),
+            ],
         )
-        .console_user(
-            "/role_profiles/{id}/members",
-            axum::routing::post(add_member_handler),
+        .console_admin("/role_profiles/{id}/bindings", post(add_binding_handler))
+        .console_admin(
+            "/role_profiles/{id}/bindings/{principal_id}",
+            delete(remove_binding_handler),
         )
-        .console_user(
-            "/role_profiles/{id}/members/{principal_id}",
-            delete(remove_member_handler),
-        )
-        .console_user(
+        .methods(
             "/role_profiles/{id}/grants",
             get(grants_handler).post(add_grant_handler),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::POST, ConsoleAdmin),
+            ],
         )
-        .console_user(
+        .console_admin(
             "/role_profiles/{id}/grants/{grant_id}",
             delete(remove_grant_handler),
         )
-        .console_user(
-            "/role_profiles/{id}/skills",
-            axum::routing::post(create_skill_handler),
-        )
-        .console_user(
+        .console_admin("/role_profiles/{id}/skills", post(create_skill_handler))
+        .methods(
             "/role_profiles/{id}/skills/{skill_id}",
             get(show_skill_handler).patch(update_skill_handler),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::PATCH, ConsoleAdmin),
+            ],
         )
         .console_user("/role_profiles/{id}/history", get(history_handler))
 }
 
-fn pool(state: &AppState) -> Result<sqlx::PgPool, ConsoleError> {
-    state.console_session_db().map_err(|_| {
-        ConsoleError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the console database is not configured",
-        )
-    })
+fn decode_role_id(oid: &str) -> Result<i64, ConsoleError> {
+    Ok(RoleModel::decode_oid(oid).ok_or_else(RoleModel::not_found)?)
 }
 
-fn role_not_found() -> ConsoleError {
-    ConsoleError::not_found("Role not found")
+fn viewer(user: &ConsoleUser) -> Option<i64> {
+    (!user.admin).then_some(user.id)
 }
 
-/// The role a path names, when the caller may manage it.
-async fn manageable_role(
+async fn visible_role(
     pool: &sqlx::PgPool,
     oid: &str,
     user: &ConsoleUser,
 ) -> Result<i64, ConsoleError> {
-    let role_id = RoleModel::decode_oid(oid).ok_or_else(role_not_found)?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE id = $1)")
-        .bind(role_id)
-        .fetch_one(pool)
-        .await
-        .map_err(ConsoleError::internal)?;
-    if !exists {
-        return Err(role_not_found());
+    let role_id = decode_role_id(oid)?;
+    if !role_is_visible(pool, role_id, viewer(user)).await? {
+        return Err(RoleModel::not_found().into());
     }
-    if user.admin || can_edit_role(pool, role_id, user.id).await? {
-        Ok(role_id)
-    } else {
-        Err(role_not_found())
-    }
+    Ok(role_id)
 }
 
 async fn list_handler(
@@ -128,8 +130,13 @@ async fn list_handler(
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
     let mut roles = Vec::new();
-    for role_id in manageable_role_ids(&pool, user.id, user.admin).await? {
-        roles.push(show_role_profile(&pool, role_id).await?);
+    let viewer_id = viewer(&user);
+    for role_id in visible_role_ids(&pool, viewer_id).await? {
+        match show_role_profile(&pool, role_id, viewer_id).await {
+            Ok(role) => roles.push(role),
+            Err(centaur_console_db::areas::principals::PrincipalError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(json_data(roles))
 }
@@ -140,7 +147,7 @@ async fn create_handler(
     ConsoleData(write): ConsoleData<RoleProfileWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role = create_role_profile(&pool, &write, user.id, user.admin).await?;
+    let role = create_role_profile(&pool, &write, user.id).await?;
     Ok(created_data(role))
 }
 
@@ -150,8 +157,9 @@ async fn show_handler(
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    Ok(json_data(show_role_profile(&pool, role_id).await?))
+    Ok(json_data(
+        show_role_profile(&pool, decode_role_id(&id)?, viewer(&user)).await?,
+    ))
 }
 
 async fn update_handler(
@@ -161,13 +169,19 @@ async fn update_handler(
     ConsoleData(write): ConsoleData<RoleProfileWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    let role = update_role_profile(&pool, role_id, &write, user.id, user.admin).await?;
+    let role_id = visible_role(&pool, &id, &user).await?;
+    let role = update_role_profile(&pool, role_id, &write, user.id).await?;
     Ok(json_data(role))
 }
 
-// Skills a role owns. They are reached only through the role, so each handler
-// needs nothing beyond the caller being able to manage it.
+async fn delete_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+) -> Result<Response, ConsoleError> {
+    delete_role_with_actor(&pool(&state)?, decode_role_id(&id)?, Some(user.id)).await?;
+    Ok(no_content())
+}
 
 async fn create_skill_handler(
     State(state): State<AppState>,
@@ -176,7 +190,7 @@ async fn create_skill_handler(
     ConsoleData(write): ConsoleData<RoleSkillDraft>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
+    let role_id = visible_role(&pool, &id, &user).await?;
     let skill = create_role_skill(&pool, role_id, &write, user.id).await?;
     Ok(created_data(skill))
 }
@@ -187,8 +201,11 @@ async fn show_skill_handler(
     Path((id, skill_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    Ok(json_data(show_role_skill(&pool, role_id, &skill_id).await?))
+    let role_id = decode_role_id(&id)?;
+    let mut tx = read_role(&pool, role_id, viewer(&user)).await?;
+    let skill = show_role_skill(&mut tx, role_id, &skill_id).await?;
+    tx.commit().await?;
+    Ok(json_data(skill))
 }
 
 async fn update_skill_handler(
@@ -198,31 +215,31 @@ async fn update_skill_handler(
     ConsoleData(write): ConsoleData<RoleSkillDraft>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
+    let role_id = visible_role(&pool, &id, &user).await?;
     let skill = update_role_skill(&pool, role_id, &skill_id, &write, user.id).await?;
     Ok(json_data(skill))
 }
 
-async fn add_member_handler(
+async fn add_binding_handler(
     State(state): State<AppState>,
     user: ConsoleUser,
     Path(id): Path<String>,
-    ConsoleData(write): ConsoleData<RoleMemberWrite>,
+    ConsoleData(write): ConsoleData<RoleBindingWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    add_role_member(&pool, role_id, &write, user.id).await?;
-    Ok(created_data(show_role_profile(&pool, role_id).await?))
+    let role_id = visible_role(&pool, &id, &user).await?;
+    add_role_binding(&pool, role_id, &write, user.id).await?;
+    Ok(created_data(show_role_profile(&pool, role_id, None).await?))
 }
 
-async fn remove_member_handler(
+async fn remove_binding_handler(
     State(state): State<AppState>,
     user: ConsoleUser,
     Path((id, principal_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    remove_role_member(&pool, role_id, &principal_id, user.id).await?;
+    let role_id = visible_role(&pool, &id, &user).await?;
+    remove_role_binding(&pool, role_id, &principal_id, user.id).await?;
     Ok(no_content())
 }
 
@@ -232,20 +249,20 @@ async fn grants_handler(
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
+    let role_id = decode_role_id(&id)?;
+    let mut tx = read_role(&pool, role_id, viewer(&user)).await?;
     let mut payloads = Vec::new();
-    for row in list_grants(&pool, Grantee::Role(role_id)).await? {
-        payloads.push(console_grant_payload(&pool, &row).await?);
+    for row in list_grants(&mut *tx, Grantee::Role(role_id)).await? {
+        payloads.push(console_grant_payload_in(&mut tx, &row).await?);
     }
+    tx.commit().await?;
     Ok(json_data(payloads))
 }
 
 async fn attachable_secrets_handler(
     State(state): State<AppState>,
-    user: ConsoleUser,
 ) -> Result<Response, ConsoleError> {
-    let pool = pool(&state)?;
-    Ok(json_data(attachable_secrets(&pool, user.id).await?))
+    Ok(json_data(attachable_secrets(&pool(&state)?).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -265,7 +282,7 @@ struct ChannelOptionsMeta {
     catalog_error: Option<String>,
 }
 
-/// Channel search for the member picker. It shows what the caller could see
+/// Channel search for the binding picker. It shows what the caller could see
 /// in Slack: public channels, plus private channels the caller's linked Slack
 /// account shares with the bot. A channel outside that set can still be added
 /// by id.
@@ -306,12 +323,7 @@ async fn add_grant_handler(
     ConsoleData(body): ConsoleData<RoleGrantBody>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    // Attaching a secret to a role gives its use to every member, so a
-    // non-admin may attach only a secret of their own.
-    if !user.admin && !owns_static_secret(&pool, &body.static_secret_id, user.id).await? {
-        return Err(ConsoleError::not_found("StaticSecret not found"));
-    }
+    let role_id = visible_role(&pool, &id, &user).await?;
     let write = GrantWrite {
         role_id: Some(RoleModel::oid(role_id)),
         static_secret_id: Some(body.static_secret_id.clone()),
@@ -338,11 +350,10 @@ async fn remove_grant_handler(
     Path((id, grant_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
+    let role_id = visible_role(&pool, &id, &user).await?;
     let grant_not_found = || ConsoleError::not_found("Grant not found");
     let grant_row_id = GrantModel::decode_oid(&grant_id).ok_or_else(grant_not_found)?;
-    // The grant has to belong to the role in the path, or a member of one
-    // role could remove another role's grants.
+    // The grant has to belong to the role in the path.
     let row = list_grants(&pool, Grantee::Role(role_id))
         .await?
         .into_iter()
@@ -367,6 +378,9 @@ async fn history_handler(
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let role_id = manageable_role(&pool, &id, &user).await?;
-    Ok(json_data(role_history(&pool, role_id, 200).await?))
+    let role_id = decode_role_id(&id)?;
+    let mut tx = read_role(&pool, role_id, viewer(&user)).await?;
+    let history = role_history(&mut *tx, role_id, 200).await?;
+    tx.commit().await?;
+    Ok(json_data(history))
 }

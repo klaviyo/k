@@ -1,23 +1,15 @@
-//! Console's role profiles area: what a role adds to an agent's behaviour on
-//! top of its grants. A role can carry run settings (harness, model, reasoning
-//! effort, repos), linked Console skills, and a history of changes, and the
-//! people who hold a role can manage it without being Console admins.
-//!
-//! Who may edit a role is derived from data the Console already keeps: the
-//! role's creator, plus every Console user linked to a principal that holds
-//! the role. That applies only to roles created here, which are labelled as
-//! managed by their members; every other role, and any role assigned to
-//! principals by default, stays admin-only.
+//! Role settings, skills, runtime bindings, and Console change history.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
 use crate::FieldErrors;
 use crate::areas::automation::{
     Skill, SkillDraft, SkillWriteError, archive_skill, create_skill, skill_by_id, update_skill,
 };
-use crate::areas::principals::{PrincipalError, Result, RoleRow};
+use crate::areas::principals::{PrincipalError, ROLE_COLUMNS, Result, RoleRow, present};
+use crate::areas::teams::{RoleTeamSummary, team_summary};
 use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
@@ -45,49 +37,62 @@ pub const ROLE_SKILLS_MAX: usize = 50;
 /// The most skill text a role gives an agent in full at session start.
 pub const ROLE_ALWAYS_APPLY_MAX_BYTES: usize = 64 * 1024;
 
-/// SQL: principal `p` is one of Console user `{user}`'s own principals, either
-/// its Console principal or the Slack principal of one of its Slack
-/// identities. A channel principal is never a person's.
-fn principal_of_user(user: &str) -> String {
-    format!(
-        "(p.console_user_id = {user} OR (p.kind = 'slack_dm' \
-           AND NULLIF(trim(p.slack_user_id), '') IS NOT NULL \
-           AND NULLIF(trim(p.slack_team_id), '') IS NOT NULL \
-           AND EXISTS (SELECT 1 FROM user_identities ui \
-             WHERE ui.user_id = {user} AND ui.provider = 'slack' \
-               AND lower(trim(ui.subject)) = lower(trim(p.slack_user_id)) \
-               AND lower(trim(ui.team_id)) = lower(trim(p.slack_team_id)))))"
-    )
-}
+/// Principals that represent a shared surface.
+pub(super) const SURFACE_KINDS: &[&str] = &[
+    "slack_channel",
+    "discord_channel",
+    "teams_conversation",
+    "linear_issue",
+];
 
-/// The `managed-by` label value of a role its members manage. Roles created
-/// here carry it. Holding any other role grants no edit rights: admins curate
-/// those, and some (the per-user `user-mcp` role, default roles) are held by
-/// everyone.
-pub const MEMBER_MANAGED: &str = "members";
+const VISIBLE_ROLES: &str = "($1::bigint IS NULL OR EXISTS (\
+    SELECT 1 FROM team_members m WHERE m.team_id = roles.team_id AND m.user_id = $1\
+))";
 
-/// SQL: role `roles` may be edited by Console user `{user}` without admin
-/// rights.
-fn member_editable(user: &str) -> String {
-    format!(
-        "(NOT roles.assign_by_default AND roles.labels->>'managed-by' = '{MEMBER_MANAGED}' \
-          AND (roles.created_by_id = {user} OR EXISTS ( \
-           SELECT 1 FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id \
-           WHERE pr.role_id = roles.id AND {})))",
-        principal_of_user(user)
-    )
-}
-
-/// Whether `user_id` may edit `role_id` without admin rights.
-pub async fn can_edit_role(pool: &PgPool, role_id: i64, user_id: i64) -> Result<bool> {
+/// A missing viewer id means the caller has Console admin access.
+pub async fn visible_role_ids(pool: &PgPool, viewer_id: Option<i64>) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM roles WHERE roles.id = $1 AND {})",
-        member_editable("$2")
+        "SELECT id FROM roles WHERE {VISIBLE_ROLES} \
+         ORDER BY name NULLS LAST, id"
     )))
-    .bind(role_id)
-    .bind(user_id)
-    .fetch_one(pool)
+    .bind(viewer_id)
+    .fetch_all(pool)
     .await?)
+}
+
+pub async fn role_is_visible<'e>(
+    executor: impl PgExecutor<'e>,
+    role_id: i64,
+    viewer_id: Option<i64>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM roles WHERE {VISIBLE_ROLES} AND id = $2)"
+    )))
+    .bind(viewer_id)
+    .bind(role_id)
+    .fetch_one(executor)
+    .await?)
+}
+
+/// Opens the snapshot used to authorize and read a role's subresources.
+pub async fn read_role(
+    pool: &PgPool,
+    role_id: i64,
+    viewer_id: Option<i64>,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = role_snapshot(pool).await?;
+    if !role_is_visible(&mut *tx, role_id, viewer_id).await? {
+        return Err(model::Role::not_found().into());
+    }
+    Ok(tx)
+}
+
+async fn role_snapshot(pool: &PgPool) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 // --- payloads --------------------------------------------------------------
@@ -106,7 +111,7 @@ pub struct RoleSkillPayload {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct RoleMemberPayload {
+pub struct RoleBindingPayload {
     pub principal_id: String,
     pub foreign_id: Option<String>,
     pub name: Option<String>,
@@ -114,8 +119,6 @@ pub struct RoleMemberPayload {
     pub slack_channel_id: Option<String>,
     /// The channel's name, when it is a public channel the bot knows.
     pub slack_channel_name: Option<String>,
-    /// The Console user this principal belongs to, when it is a person's.
-    pub user_email: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -124,15 +127,14 @@ pub struct RoleProfilePayload {
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub assign_by_default: bool,
-    /// Whether the role's members may edit it (otherwise only admins).
-    pub member_managed: bool,
+    pub team: Option<RoleTeamSummary>,
     pub description: Option<String>,
     pub harness: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub repos: Vec<String>,
     pub skills: Vec<RoleSkillPayload>,
-    pub members: Vec<RoleMemberPayload>,
+    pub bindings: Vec<RoleBindingPayload>,
     pub created_by_email: Option<String>,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: time::PrimitiveDateTime,
@@ -189,6 +191,8 @@ pub struct RoleProfileWrite {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    pub team_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
     pub description: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     pub harness: Option<Option<String>>,
@@ -200,16 +204,6 @@ pub struct RoleProfileWrite {
     pub repos: Option<Vec<String>>,
     #[serde(default)]
     pub skills: Option<Vec<RoleSkillWrite>>,
-}
-
-/// Distinguishes an absent field (`None`) from a present `null`
-/// (`Some(None)`).
-fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn clean(value: &Option<String>) -> Option<String> {
@@ -405,17 +399,13 @@ async fn linked_skills(conn: &mut PgConnection, role_id: i64) -> Result<Vec<Link
     .await?)
 }
 
-/// Replaces a role's linked skills. `actor` must be able to read every skill
-/// it adds, so a role cannot be used to reach someone else's private skill,
-/// and a skill another role owns is never linkable. A skill the role owns
-/// that is left out of the list is archived: it exists only as part of the
-/// role.
+/// Replaces a role's linked skills. A skill owned by another role cannot be
+/// linked. A skill this role owns is archived when removed from the list.
 async fn replace_skills(
     conn: &mut PgConnection,
     role_id: i64,
     skills: &[RoleSkillWrite],
     actor: i64,
-    actor_is_admin: bool,
 ) -> Result<()> {
     let mut errors = FieldErrors::new();
     if skills.len() > ROLE_SKILLS_MAX {
@@ -440,18 +430,11 @@ async fn replace_skills(
         if wanted.iter().any(|(existing, _)| *existing == id) {
             continue;
         }
-        let row: Option<(bool, bool, i32)> = sqlx::query_as(
-            "SELECT \
-               (skills.role_id IS NULL AND (skills.visibility = 'shared' OR skills.user_id = $2 \
-                OR skills.id IN (SELECT skill_id FROM skill_editors WHERE user_id = $2) \
-                OR skills.id IN (SELECT skill_id FROM skill_readers WHERE user_id = $2))) \
-                 AS readable, \
-               (skills.role_id IS NOT NULL AND skills.role_id <> $3) AS foreign_owned, \
-               octet_length(skills.content) \
-             FROM skills WHERE skills.id = $1 AND skills.archived_at IS NULL",
+        let row: Option<(bool, i32)> = sqlx::query_as(
+            "SELECT (role_id IS NOT NULL AND role_id <> $2), octet_length(content) \
+             FROM skills WHERE id = $1 AND archived_at IS NULL",
         )
         .bind(id)
-        .bind(actor)
         .bind(role_id)
         .fetch_optional(&mut *conn)
         .await?;
@@ -459,8 +442,8 @@ async fn replace_skills(
         match row {
             None if already_linked => wanted.push((id, skill.always_apply)),
             None => errors.add("skills", format!("{:?} was not found", skill.id)),
-            Some((readable, foreign_owned, bytes)) => {
-                if foreign_owned || !(readable || actor_is_admin || already_linked) {
+            Some((foreign_owned, bytes)) => {
+                if foreign_owned {
                     errors.add("skills", format!("{:?} was not found", skill.id));
                     continue;
                 }
@@ -582,7 +565,7 @@ fn skill_write_error(error: SkillWriteError) -> PrincipalError {
 }
 
 /// The active skill `skill_oid` names, when `role_id` owns it.
-async fn owned_skill(pool: &PgPool, role_id: i64, skill_oid: &str) -> Result<Skill> {
+async fn owned_skill(conn: &mut PgConnection, role_id: i64, skill_oid: &str) -> Result<Skill> {
     let id = model::Skill::decode_oid(skill_oid).ok_or_else(model::Skill::not_found)?;
     let owned: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM skills \
@@ -590,27 +573,26 @@ async fn owned_skill(pool: &PgPool, role_id: i64, skill_oid: &str) -> Result<Ski
     )
     .bind(id)
     .bind(role_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     if !owned {
         return Err(model::Skill::not_found().into());
     }
-    Ok(skill_by_id(pool, id)
+    Ok(skill_by_id(conn, id)
         .await?
         .ok_or_else(model::Skill::not_found)?)
 }
 
 pub async fn show_role_skill(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     role_id: i64,
     skill_oid: &str,
 ) -> Result<RoleOwnedSkillPayload> {
-    Ok(owned_skill(pool, role_id, skill_oid).await?.into())
+    Ok(owned_skill(conn, role_id, skill_oid).await?.into())
 }
 
 /// Creates a skill that belongs to the role and links it. The skill is
-/// private and stays out of the catalog; holding the role is the only way to
-/// read or edit it.
+/// private and stays out of the catalog.
 pub async fn create_role_skill(
     pool: &PgPool,
     role_id: i64,
@@ -676,7 +658,10 @@ pub async fn update_role_skill(
     write: &RoleSkillDraft,
     actor: i64,
 ) -> Result<RoleOwnedSkillPayload> {
-    let skill = owned_skill(pool, role_id, skill_oid).await?;
+    let skill = {
+        let mut conn = pool.acquire().await?;
+        owned_skill(&mut conn, role_id, skill_oid).await?
+    };
     let updated = update_skill(pool, &skill, skill_draft(write), None, None)
         .await
         .map_err(skill_write_error)?;
@@ -730,11 +715,17 @@ pub async fn record_revision_on(
 }
 
 /// What a role's history stores for its settings and skills.
-async fn snapshot(conn: &mut PgConnection, role_id: i64, name: Option<&str>) -> Result<Value> {
+async fn snapshot(
+    conn: &mut PgConnection,
+    role_id: i64,
+    name: Option<&str>,
+    team_id: Option<i64>,
+) -> Result<Value> {
     let settings = settings_row(conn, role_id).await?;
     let skills = linked_skills(conn, role_id).await?;
     Ok(json!({
         "name": name,
+        "team_id": team_id.map(model::Team::oid),
         "description": settings.description,
         "harness": settings.harness,
         "model": settings.model,
@@ -760,13 +751,24 @@ fn changed_keys(before: &Value, after: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Creates a role with its profile and makes `creator`'s own Console
-/// principal a member, so the creator keeps access to what they made.
+async fn resolve_team(conn: &mut PgConnection, oid: &str) -> Result<i64> {
+    let id = model::Team::decode_oid(oid.trim());
+    sqlx::query_scalar("SELECT id FROM teams WHERE id = $1 FOR KEY SHARE")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| {
+            let mut errors = FieldErrors::new();
+            errors.add("team_id", "does not identify an existing team");
+            errors.into()
+        })
+}
+
+/// Creates a role without assigning it to any runtime principal.
 pub async fn create_role_profile(
     pool: &PgPool,
     write: &RoleProfileWrite,
     creator: i64,
-    creator_is_admin: bool,
 ) -> Result<RoleProfilePayload> {
     let name = validated_name(write.name.as_deref().unwrap_or_default())?;
     let settings = merged_settings(
@@ -776,38 +778,27 @@ pub async fn create_role_profile(
         },
         write,
     )?;
-    // Signing in does not create a person's Console principal, so make sure
-    // the creator has one to hold the role with.
-    let own_principal = user_principal(pool, creator).await?;
     let mut tx = pool.begin().await?;
+    let team_id = match &write.team_id {
+        Some(Some(oid)) => Some(resolve_team(&mut tx, oid).await?),
+        _ => None,
+    };
     let now = timestamp::now();
     let role_id: i64 = sqlx::query_scalar(
-        "INSERT INTO roles (name, labels, assign_by_default, created_by_id, created_at, updated_at) \
-         VALUES ($1, $4, false, $2, $3, $3) RETURNING id",
+        "INSERT INTO roles (name, team_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $4) RETURNING id",
     )
     .bind(&name)
+    .bind(team_id)
     .bind(creator)
     .bind(now)
-    .bind(json!({ "managed-by": MEMBER_MANAGED }))
     .fetch_one(&mut *tx)
     .await?;
     save_settings(&mut tx, role_id, &settings, creator).await?;
     if let Some(skills) = &write.skills {
-        replace_skills(&mut tx, role_id, skills, creator, creator_is_admin).await?;
+        replace_skills(&mut tx, role_id, skills, creator).await?;
     }
-    if let Some(principal_id) = own_principal {
-        sqlx::query(
-            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-             VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
-        )
-        .bind(principal_id)
-        .bind(role_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-    }
-    let after = snapshot(&mut tx, role_id, Some(&name)).await?;
+    let after = snapshot(&mut tx, role_id, Some(&name), team_id).await?;
     record_revision(
         &mut tx,
         role_id,
@@ -817,7 +808,7 @@ pub async fn create_role_profile(
     )
     .await?;
     tx.commit().await?;
-    show_role_profile(pool, role_id).await
+    show_role_profile(pool, role_id, None).await
 }
 
 /// Applies a profile write to an existing role and records what changed.
@@ -826,35 +817,46 @@ pub async fn update_role_profile(
     role_id: i64,
     write: &RoleProfileWrite,
     actor: i64,
-    actor_is_admin: bool,
 ) -> Result<RoleProfilePayload> {
     let mut tx = pool.begin().await?;
-    let row: RoleRow = model::find_by_id::<model::Role, RoleRow, _>(&mut *tx, role_id)
-        .await?
-        .ok_or_else(model::Role::not_found)?;
-    let before = snapshot(&mut tx, role_id, row.name.as_deref()).await?;
-    let mut name = row.name.clone();
-    if let Some(next) = &write.name {
-        let next = validated_name(next)?;
-        if row.name.as_deref() != Some(next.as_str()) {
-            sqlx::query("UPDATE roles SET name = $2, updated_at = $3 WHERE id = $1")
-                .bind(role_id)
-                .bind(&next)
-                .bind(timestamp::now())
-                .execute(&mut *tx)
-                .await?;
-        }
-        name = Some(next);
+    let row: RoleRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ROLE_COLUMNS} FROM roles WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(role_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(model::Role::not_found)?;
+    let before = snapshot(&mut tx, role_id, row.name.as_deref(), row.team_id).await?;
+    let name = match &write.name {
+        Some(name) => Some(validated_name(name)?),
+        None => row.name,
+    };
+    let team_id = match &write.team_id {
+        Some(Some(oid)) => Some(resolve_team(&mut tx, oid).await?),
+        Some(None) => None,
+        None => row.team_id,
+    };
+    if team_id.is_some() && row.assign_by_default {
+        let mut errors = FieldErrors::new();
+        errors.add("team_id", "a default role cannot be assigned to a team");
+        return Err(errors.into());
     }
     let current = settings_row(&mut tx, role_id).await?;
     let settings = merged_settings(&current, write)?;
     save_settings(&mut tx, role_id, &settings, actor).await?;
     if let Some(skills) = &write.skills {
-        replace_skills(&mut tx, role_id, skills, actor, actor_is_admin).await?;
+        replace_skills(&mut tx, role_id, skills, actor).await?;
     }
-    let after = snapshot(&mut tx, role_id, name.as_deref()).await?;
+    let after = snapshot(&mut tx, role_id, name.as_deref(), team_id).await?;
     let changed = changed_keys(&before, &after);
     if !changed.is_empty() {
+        sqlx::query("UPDATE roles SET name = $2, team_id = $3, updated_at = $4 WHERE id = $1")
+            .bind(role_id)
+            .bind(&name)
+            .bind(team_id)
+            .bind(timestamp::now())
+            .execute(&mut *tx)
+            .await?;
         record_revision(
             &mut tx,
             role_id,
@@ -863,79 +865,49 @@ pub async fn update_role_profile(
             json!({ "changed": changed, "before": before, "after": after }),
         )
         .await?;
-        // Sessions read the profile when they start, and a principal's cached
-        // sync config should not outlive a change to what its role carries.
-        invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
+        if changed.iter().any(|key| key != "team_id") {
+            invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
+        }
     }
     tx.commit().await?;
-    show_role_profile(pool, role_id).await
+    show_role_profile(pool, role_id, None).await
 }
 
-// --- members ---------------------------------------------------------------
+// --- runtime bindings ------------------------------------------------------
 
-/// Who to add to a role: exactly one of the fields.
+/// The surface to bind. Exactly one reference is required.
 #[derive(Clone, Debug, Default, Deserialize)]
-pub struct RoleMemberWrite {
-    /// A principal's `prn_...` id.
-    #[serde(default)]
+pub struct RoleBindingWrite {
     pub principal_id: Option<String>,
-    /// A Console user's email; resolves to that user's Console principal.
-    #[serde(default)]
-    pub email: Option<String>,
-    /// A Slack channel id; resolves to that channel's principal.
-    #[serde(default)]
     pub slack_channel_id: Option<String>,
 }
 
-async fn resolve_member(pool: &PgPool, write: &RoleMemberWrite) -> Result<i64> {
+async fn resolve_binding(conn: &mut PgConnection, write: &RoleBindingWrite) -> Result<i64> {
     let principal = clean(&write.principal_id);
-    let email = clean(&write.email);
     let channel = clean(&write.slack_channel_id);
     let mut errors = FieldErrors::new();
-    let given = [principal.is_some(), email.is_some(), channel.is_some()]
-        .iter()
-        .filter(|given| **given)
-        .count();
-    if given != 1 {
-        errors.add_base("give exactly one of principal_id, email, slack_channel_id");
+    if principal.is_some() == channel.is_some() {
+        errors.add_base("give exactly one of principal_id, slack_channel_id");
         return Err(errors.into());
     }
     if let Some(oid) = principal {
         let id = model::Principal::decode_oid(&oid);
-        let found: Option<i64> = match id {
-            Some(id) => {
-                sqlx::query_scalar("SELECT id FROM principals WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(pool)
-                    .await?
-            }
-            None => None,
-        };
-        return found.ok_or_else(|| model::Principal::not_found().into());
-    }
-    if let Some(email) = email {
-        let user_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE lower(email) = lower($1) AND status = 'active'",
+        return sqlx::query_scalar(
+            "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR SHARE",
         )
-        .bind(&email)
-        .fetch_optional(pool)
-        .await?;
-        let principal = match user_id {
-            Some(user_id) => user_principal(pool, user_id).await?,
-            None => None,
-        };
-        return principal.ok_or_else(|| {
-            errors.add("email", "is not an active Console user");
-            errors.into()
-        });
+        .bind(id)
+        .bind(SURFACE_KINDS)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| model::Principal::not_found().into());
     }
     let channel = channel.unwrap_or_default();
     let found: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
-         ORDER BY id LIMIT 2",
+         ORDER BY id LIMIT 2 FOR SHARE",
     )
     .bind(&channel)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     match found.as_slice() {
         [id] => Ok(*id),
@@ -956,29 +928,15 @@ async fn resolve_member(pool: &PgPool, write: &RoleMemberWrite) -> Result<i64> {
     }
 }
 
-/// The Console principal of an active user, created if the user does not have
-/// one yet. `None` when the user is missing or not active.
-async fn user_principal(pool: &PgPool, user_id: i64) -> Result<Option<i64>> {
-    let Some(user) = crate::find_console_user(pool, user_id).await? else {
-        return Ok(None);
-    };
-    if user.status != crate::ConsoleUserStatus::Active {
-        return Ok(None);
-    }
-    let principal = crate::areas::auth_pages::provision_user_principal(pool, &user).await?;
-    Ok(Some(principal.id))
-}
-
-/// Assigns the role to the principal a member write names. Returns whether
-/// the assignment is new.
-pub async fn add_role_member(
+pub async fn add_role_binding(
     pool: &PgPool,
     role_id: i64,
-    write: &RoleMemberWrite,
+    write: &RoleBindingWrite,
     actor: i64,
 ) -> Result<bool> {
-    let principal_id = resolve_member(pool, write).await?;
     let mut tx = pool.begin().await?;
+    lock_role(&mut tx, role_id).await?;
+    let principal_id = resolve_binding(&mut tx, write).await?;
     let inserted = sqlx::query(
         "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
          VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
@@ -992,15 +950,15 @@ pub async fn add_role_member(
         == 1;
     if inserted {
         invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-        let detail = member_detail(&mut tx, principal_id).await?;
-        record_revision(&mut tx, role_id, Some(actor), "member_added", detail).await?;
+        let detail = binding_detail(&mut tx, principal_id).await?;
+        record_revision(&mut tx, role_id, Some(actor), "binding_added", detail).await?;
     }
     tx.commit().await?;
     Ok(inserted)
 }
 
 /// Removes the role from a principal.
-pub async fn remove_role_member(
+pub async fn remove_role_binding(
     pool: &PgPool,
     role_id: i64,
     principal_oid: &str,
@@ -1009,24 +967,37 @@ pub async fn remove_role_member(
     let principal_id = model::Principal::decode_oid(principal_oid.trim())
         .ok_or_else(model::Principal::not_found)?;
     let mut tx = pool.begin().await?;
-    let deleted =
-        sqlx::query("DELETE FROM principal_roles WHERE principal_id = $1 AND role_id = $2")
-            .bind(principal_id)
-            .bind(role_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+    lock_role(&mut tx, role_id).await?;
+    let deleted = sqlx::query(
+        "DELETE FROM principal_roles pr USING principals p \
+         WHERE pr.principal_id = p.id AND p.id = $1 AND pr.role_id = $2 AND p.kind = ANY($3)",
+    )
+    .bind(principal_id)
+    .bind(role_id)
+    .bind(SURFACE_KINDS)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if deleted == 0 {
         return Err(model::PrincipalRole::not_found().into());
     }
     invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-    let detail = member_detail(&mut tx, principal_id).await?;
-    record_revision(&mut tx, role_id, Some(actor), "member_removed", detail).await?;
+    let detail = binding_detail(&mut tx, principal_id).await?;
+    record_revision(&mut tx, role_id, Some(actor), "binding_removed", detail).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn member_detail(conn: &mut PgConnection, principal_id: i64) -> Result<Value> {
+async fn lock_role(conn: &mut PgConnection, role_id: i64) -> Result<()> {
+    sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE id = $1 FOR KEY SHARE")
+        .bind(role_id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(model::Role::not_found)?;
+    Ok(())
+}
+
+async fn binding_detail(conn: &mut PgConnection, principal_id: i64) -> Result<Value> {
     let row: Option<(Option<String>, Option<String>, String)> =
         sqlx::query_as("SELECT foreign_id, name, kind FROM principals WHERE id = $1")
             .bind(principal_id)
@@ -1044,39 +1015,42 @@ async fn member_detail(conn: &mut PgConnection, principal_id: i64) -> Result<Val
 // --- reads -----------------------------------------------------------------
 
 #[derive(Clone, Debug, sqlx::FromRow)]
-struct MemberRow {
+struct BindingRow {
     id: i64,
     foreign_id: Option<String>,
     name: Option<String>,
     kind: String,
     slack_channel_id: Option<String>,
     slack_channel_name: Option<String>,
-    user_email: Option<String>,
 }
 
-pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfilePayload> {
-    let mut conn = pool.acquire().await?;
-    let row: RoleRow = model::find_by_id::<model::Role, RoleRow, _>(&mut *conn, role_id)
-        .await?
-        .ok_or_else(model::Role::not_found)?;
+pub async fn show_role_profile(
+    pool: &PgPool,
+    role_id: i64,
+    viewer_id: Option<i64>,
+) -> Result<RoleProfilePayload> {
+    let mut conn = role_snapshot(pool).await?;
+    let row: RoleRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {ROLE_COLUMNS} FROM roles WHERE {VISIBLE_ROLES} AND id = $2"
+    )))
+    .bind(viewer_id)
+    .bind(role_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(model::Role::not_found)?;
+    let team = team_summary(&mut conn, row.team_id).await?;
     let settings = settings_row(&mut conn, role_id).await?;
     let skills = linked_skills(&mut conn, role_id).await?;
-    let members: Vec<MemberRow> = sqlx::query_as(
+    let bindings: Vec<BindingRow> = sqlx::query_as(
         "SELECT p.id, p.foreign_id, p.name, p.kind, p.slack_channel_id, \
            (SELECT c.name FROM slack_bot_channels c \
               WHERE c.channel_id = p.slack_channel_id AND c.private = false \
-              ORDER BY c.channel_id LIMIT 1) AS slack_channel_name, \
-           COALESCE(u.email, (SELECT iu.email FROM user_identities ui \
-              JOIN users iu ON iu.id = ui.user_id \
-              WHERE p.kind = 'slack_dm' AND ui.provider = 'slack' \
-                AND lower(trim(ui.subject)) = lower(trim(p.slack_user_id)) \
-                AND lower(trim(ui.team_id)) = lower(trim(p.slack_team_id)) \
-              ORDER BY ui.id LIMIT 1)) AS user_email \
+              ORDER BY c.channel_id LIMIT 1) AS slack_channel_name \
          FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id \
-         LEFT JOIN users u ON u.id = p.console_user_id \
-         WHERE pr.role_id = $1 ORDER BY pr.id ASC",
+         WHERE pr.role_id = $1 AND p.kind = ANY($2) ORDER BY pr.id",
     )
     .bind(role_id)
+    .bind(SURFACE_KINDS)
     .fetch_all(&mut *conn)
     .await?;
     let created_by_email: Option<String> =
@@ -1084,13 +1058,13 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
             .bind(row.created_by_id)
             .fetch_optional(&mut *conn)
             .await?;
+    conn.commit().await?;
     Ok(RoleProfilePayload {
         id: model::Role::oid(row.id),
         foreign_id: row.foreign_id,
         name: row.name,
         assign_by_default: row.assign_by_default,
-        member_managed: !row.assign_by_default
-            && row.labels.get("managed-by").and_then(Value::as_str) == Some(MEMBER_MANAGED),
+        team,
         description: settings.description,
         harness: settings.harness,
         model: settings.model,
@@ -1108,16 +1082,15 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
                 owned: skill.owned,
             })
             .collect(),
-        members: members
+        bindings: bindings
             .into_iter()
-            .map(|member| RoleMemberPayload {
-                principal_id: model::Principal::oid(member.id),
-                foreign_id: member.foreign_id,
-                name: member.name,
-                kind: member.kind,
-                slack_channel_id: member.slack_channel_id,
-                slack_channel_name: member.slack_channel_name,
-                user_email: member.user_email,
+            .map(|binding| RoleBindingPayload {
+                principal_id: model::Principal::oid(binding.id),
+                foreign_id: binding.foreign_id,
+                name: binding.name,
+                kind: binding.kind,
+                slack_channel_id: binding.slack_channel_id,
+                slack_channel_name: binding.slack_channel_name,
             })
             .collect(),
         created_by_email,
@@ -1126,28 +1099,9 @@ pub async fn show_role_profile(pool: &PgPool, role_id: i64) -> Result<RoleProfil
     })
 }
 
-/// The role ids `user_id` may manage: every role for an admin, otherwise the
-/// ones it created or holds, never a default role.
-pub async fn manageable_role_ids(pool: &PgPool, user_id: i64, is_admin: bool) -> Result<Vec<i64>> {
-    let sql = if is_admin {
-        "SELECT roles.id FROM roles WHERE $1::bigint IS NOT NULL \
-         ORDER BY roles.name ASC NULLS LAST, roles.id ASC"
-            .to_owned()
-    } else {
-        format!(
-            "SELECT roles.id FROM roles WHERE {} ORDER BY roles.name ASC NULLS LAST, roles.id ASC",
-            member_editable("$1")
-        )
-    };
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .fetch_all(pool)
-        .await?)
-}
-
 /// A role's history, newest first.
-pub async fn role_history(
-    pool: &PgPool,
+pub async fn role_history<'e>(
+    executor: impl PgExecutor<'e>,
     role_id: i64,
     limit: i64,
 ) -> Result<Vec<RoleRevisionPayload>> {
@@ -1158,7 +1112,7 @@ pub async fn role_history(
     )
     .bind(role_id)
     .bind(limit.clamp(1, 500))
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows
         .into_iter()
@@ -1176,7 +1130,7 @@ pub async fn role_history(
 
 // --- grants ----------------------------------------------------------------
 
-/// A secret a non-admin may attach to a role they manage.
+/// A non-broker static secret available to attach to a role.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct AttachableSecretPayload {
     pub id: String,
@@ -1185,20 +1139,11 @@ pub struct AttachableSecretPayload {
     pub kind: String,
 }
 
-/// The static secrets `user_id` created. A non-admin may attach these, and
-/// only these, to a role: attaching hands the secret's use to every member.
-pub async fn attachable_secrets(
-    pool: &PgPool,
-    user_id: i64,
-) -> Result<Vec<AttachableSecretPayload>> {
+pub async fn attachable_secrets(pool: &PgPool) -> Result<Vec<AttachableSecretPayload>> {
     let rows: Vec<(i64, Option<String>, Option<String>, String)> = sqlx::query_as(
         "SELECT ss.id, ss.name, ss.description, ss.kind FROM static_secrets ss \
-         LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id \
-         LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id \
-         WHERE ss.created_by_id = $1 AND oa.owner_only IS NOT TRUE \
-         ORDER BY ss.name ASC NULLS LAST, ss.id ASC",
+         WHERE ss.broker_credential_id IS NULL ORDER BY ss.name NULLS LAST, ss.id",
     )
-    .bind(user_id)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -1210,20 +1155,6 @@ pub async fn attachable_secrets(
             kind,
         })
         .collect())
-}
-
-/// Whether `user_id` created the static secret named by `ssr_...` id.
-pub async fn owns_static_secret(pool: &PgPool, secret_oid: &str, user_id: i64) -> Result<bool> {
-    let Some(id) = model::StaticSecret::decode_oid(secret_oid.trim()) else {
-        return Ok(false);
-    };
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM static_secrets WHERE id = $1 AND created_by_id = $2)",
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 // --- session resolution ----------------------------------------------------

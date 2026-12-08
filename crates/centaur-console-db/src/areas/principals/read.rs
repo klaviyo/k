@@ -9,6 +9,7 @@ use super::{
     PERMISSION_COLUMNS, PrincipalRow, ROLE_COLUMNS, Result, RoleRow, like_pattern,
     merge_permissions, role_summary,
 };
+use crate::areas::teams::{RoleTeamSummary, team_summary};
 use crate::model::{self, ConsoleModel};
 
 /// A principal with the permissions and roles every payload needs.
@@ -25,6 +26,7 @@ pub struct PrincipalView {
 #[derive(Clone, Debug)]
 pub struct RoleView {
     pub row: RoleRow,
+    pub team: Option<RoleTeamSummary>,
     pub permissions: Vec<super::PermissionRow>,
 }
 
@@ -112,7 +114,16 @@ async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
     .bind(row.id)
     .fetch_all(pool)
     .await?;
-    Ok(RoleView { row, permissions })
+    let team = if row.team_id.is_some() {
+        team_summary(&mut *pool.acquire().await?, row.team_id).await?
+    } else {
+        None
+    };
+    Ok(RoleView {
+        row,
+        team,
+        permissions,
+    })
 }
 
 pub(crate) async fn direct_permissions(
@@ -234,6 +245,7 @@ pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayloa
 #[derive(Clone, Debug, Serialize)]
 pub struct RolePayload {
     pub id: String,
+    pub team: Option<RoleTeamSummary>,
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub labels: Value,
@@ -247,6 +259,7 @@ pub struct RolePayload {
 pub fn role_payload(view: &RoleView) -> RolePayload {
     RolePayload {
         id: model::Role::oid(view.row.id),
+        team: view.team.clone(),
         foreign_id: view.row.foreign_id.clone(),
         name: view.row.name.clone(),
         labels: view.row.labels.clone(),

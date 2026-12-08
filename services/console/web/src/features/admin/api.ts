@@ -194,6 +194,7 @@ export interface SettingsRole {
   foreign_id: string | null;
   name: string | null;
   assign_by_default: boolean;
+  team_id: string | null;
 }
 
 export interface SystemSettings {

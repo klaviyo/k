@@ -6,10 +6,11 @@ use sqlx::PgPool;
 use sqlx::postgres::PgConnection;
 use time::PrimitiveDateTime;
 
-use crate::Result;
+use crate::areas::principals::{PrincipalError, Result as WriteResult};
 use crate::invalidate::{self, Scope};
 use crate::model::{ConsoleModel, SystemSetting as SystemSettingModel};
 use crate::write;
+use crate::{FieldErrors, Result};
 
 const SETTING_COLUMNS: &str = "\
     id, default_sandbox_repo_cache, default_sandbox_observability_enabled, \
@@ -69,6 +70,7 @@ pub struct RoleRow {
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub assign_by_default: bool,
+    pub team_id: Option<i64>,
 }
 
 fn missing() -> crate::Error {
@@ -122,7 +124,7 @@ pub async fn write_system_settings(
     id: i64,
     values: &SystemSettingValues,
     replace_roles: Option<&[i64]>,
-) -> Result<()> {
+) -> WriteResult<()> {
     let mut transaction = pool.begin().await?;
     update_in(&mut transaction, id, values).await?;
     if let Some(role_ids) = replace_roles {
@@ -156,7 +158,7 @@ async fn update_in(
 /// Every role, ordered as `Role.order(:name, :foreign_id, :id)`.
 pub async fn roles(pool: &PgPool) -> Result<Vec<RoleRow>> {
     let rows: Vec<RoleRow> = sqlx::query_as(
-        "SELECT id, foreign_id, name, assign_by_default FROM roles \
+        "SELECT id, foreign_id, name, assign_by_default, team_id FROM roles \
          ORDER BY name ASC, foreign_id ASC, id ASC",
     )
     .fetch_all(pool)
@@ -179,7 +181,7 @@ pub async fn existing_role_ids(pool: &PgPool, role_ids: &[i64]) -> Result<Vec<i6
 }
 
 /// Make exactly `role_ids` the roles new principals receive.
-pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> Result<()> {
+pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResult<()> {
     let mut transaction = pool.begin().await?;
     replace_roles_in(&mut transaction, role_ids).await?;
     transaction.commit().await?;
@@ -188,7 +190,7 @@ pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> Result<()
 
 /// Both statements set a set of rows rather than one id, which the shared
 /// update helper does not address.
-async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Result<()> {
+async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> WriteResult<()> {
     sqlx::query(
         "UPDATE roles SET assign_by_default = false, updated_at = now() \
          WHERE assign_by_default AND NOT (id = ANY($1))",
@@ -202,7 +204,23 @@ async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Re
     )
     .bind(role_ids)
     .fetch_all(&mut *connection)
-    .await?;
+    .await
+    .map_err(|error| {
+        if error
+            .as_database_error()
+            .and_then(|error| error.constraint())
+            == Some("roles_team_not_default")
+        {
+            let mut errors = FieldErrors::new();
+            errors.add(
+                "default_role_ids",
+                "team-owned roles cannot be default roles",
+            );
+            PrincipalError::Validation(errors)
+        } else {
+            error.into()
+        }
+    })?;
     // A default role is the baseline every principal has, so a role that
     // becomes one also reaches the principals that already exist. A role that
     // stops being one keeps its assignments: nothing records which of them

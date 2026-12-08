@@ -149,14 +149,14 @@ function DefaultsForm() {
               from each principal, or remove the secrets from the role, if they should lose that access.
             </p>
           </WarningAlert>
-          {settings.roles.length > 0 ? (
+          {settings.roles.some((role) => !role.team_id) ? (
             <Controller
               control={form.control}
               name="default_role_ids"
               render={({ field }) => (
                 <fieldset className="grid max-w-md gap-3 rounded-lg border bg-muted/30 p-4">
                   <legend className="sr-only">Default roles</legend>
-                  {settings.roles.map((role) => {
+                  {settings.roles.filter((role) => !role.team_id).map((role) => {
                     const id = `default-role-${role.id}`;
                     const checked = field.value.includes(role.id);
                     return (

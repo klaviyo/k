@@ -8,7 +8,9 @@ use crate::FieldErrors;
 use crate::areas::automation::{
     Skill, SkillDraft, SkillWriteError, archive_skill, create_skill, skill_by_id, update_skill,
 };
-use crate::areas::principals::{PrincipalError, ROLE_COLUMNS, Result, RoleRow, present};
+use crate::areas::principals::{
+    PrincipalError, PrincipalWrite, ROLE_COLUMNS, Result, RoleRow, present, upsert_principal,
+};
 use crate::areas::teams::{RoleTeamSummary, team_summary};
 use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
@@ -914,7 +916,12 @@ pub struct RoleBindingWrite {
     pub slack_channel_id: Option<String>,
 }
 
-async fn resolve_binding(conn: &mut PgConnection, write: &RoleBindingWrite) -> Result<i64> {
+enum BindingTarget {
+    Principal(Option<i64>),
+    SlackChannel(String),
+}
+
+fn parse_binding(write: &RoleBindingWrite) -> Result<BindingTarget> {
     let principal = clean(&write.principal_id);
     let channel = clean(&write.slack_channel_id);
     let mut errors = FieldErrors::new();
@@ -923,73 +930,121 @@ async fn resolve_binding(conn: &mut PgConnection, write: &RoleBindingWrite) -> R
         return Err(errors.into());
     }
     if let Some(oid) = principal {
-        let id = model::Principal::decode_oid(&oid);
-        return sqlx::query_scalar(
-            "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR NO KEY UPDATE",
-        )
-        .bind(id)
-        .bind(SURFACE_KINDS)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(|| model::Principal::not_found().into());
+        return Ok(BindingTarget::Principal(model::Principal::decode_oid(&oid)));
     }
-    let channel = channel.unwrap_or_default();
-    let found: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
-         ORDER BY id LIMIT 2 FOR NO KEY UPDATE",
-    )
-    .bind(&channel)
-    .fetch_all(conn)
-    .await?;
-    match found.as_slice() {
-        [id] => Ok(*id),
-        [] => {
-            errors.add(
-                "slack_channel_id",
-                "has no principal yet; mention the agent in that channel once",
-            );
-            Err(errors.into())
-        }
-        _ => {
-            errors.add(
-                "slack_channel_id",
-                "matches more than one principal; add it by principal_id",
-            );
-            Err(errors.into())
-        }
+    let channel = channel.unwrap_or_default().to_uppercase();
+    if !SLACK_CHANNEL_ID.is_match(&channel) {
+        errors.add("slack_channel_id", "is not a Slack channel id");
+        return Err(errors.into());
     }
+    Ok(BindingTarget::SlackChannel(channel))
 }
 
+/// Every principal that names Slack channel `channel`.
+async fn channel_principals<'e>(
+    executor: impl PgExecutor<'e>,
+    channel: &str,
+    for_update: bool,
+) -> Result<Vec<i64>> {
+    let suffix = if for_update { " FOR NO KEY UPDATE" } else { "" };
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
+         ORDER BY id{suffix}"
+    )))
+    .bind(channel)
+    .fetch_all(executor)
+    .await?)
+}
+
+static SLACK_CHANNEL_ID: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[CG][A-Z0-9]{8,}$").expect("valid regex"));
+
+/// Binds a runtime surface to a role. A Slack channel binds every principal
+/// that names it, creating the ingress principal when none exists yet. Returns
+/// whether any new assignment was added.
 pub async fn add_role_binding(
     pool: &PgPool,
     role_id: i64,
     write: &RoleBindingWrite,
     actor: i64,
 ) -> Result<bool> {
+    let target = parse_binding(write)?;
+    if let BindingTarget::SlackChannel(ref channel) = target
+        && channel_principals(pool, channel, false).await?.is_empty()
+    {
+        // Check that the role exists before creating a channel principal.
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE id = $1)")
+            .bind(role_id)
+            .fetch_one(pool)
+            .await?;
+        if !exists {
+            return Err(model::Role::not_found().into());
+        }
+        // The agent has not been used in the channel yet. Create its principal
+        // the way the runtime names it for a Slack thread key without a
+        // workspace (`centaur_iron_control::principal`), so the first message
+        // finds the role.
+        let foreign_id = format!("slack-channel-{}", channel.to_lowercase());
+        let write: PrincipalWrite = serde_json::from_value(json!({
+            "foreign_id": foreign_id,
+            "name": format!("Slack Channel {channel}"),
+            "kind": "slack_channel",
+            "slack_channel_id": channel,
+        }))
+        .map_err(|error| PrincipalError::Internal(error.to_string()))?;
+        upsert_principal(pool, &foreign_id, &write, actor).await?;
+    }
     let mut tx = pool.begin().await?;
     lock_role(&mut tx, role_id).await?;
-    let principal_id = resolve_binding(&mut tx, write).await?;
-    let inserted = sqlx::query(
-        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-         VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
-    )
-    .bind(principal_id)
-    .bind(role_id)
-    .bind(timestamp::now())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if inserted {
-        invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-        let detail = binding_detail(&mut tx, principal_id).await?;
+    let principal_ids = match target {
+        BindingTarget::Principal(id) => {
+            let found: i64 = sqlx::query_scalar(
+                "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR NO KEY UPDATE",
+            )
+            .bind(id)
+            .bind(SURFACE_KINDS)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(model::Principal::not_found)?;
+            vec![found]
+        }
+        BindingTarget::SlackChannel(ref channel) => {
+            let found = channel_principals(&mut *tx, channel, true).await?;
+            if found.is_empty() {
+                return Err(model::Principal::not_found().into());
+            }
+            found
+        }
+    };
+    let mut added = Vec::new();
+    for principal_id in &principal_ids {
+        let inserted = sqlx::query(
+            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
+        )
+        .bind(principal_id)
+        .bind(role_id)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if inserted {
+            invalidate::invalidate(&mut tx, Scope::Principal(*principal_id)).await?;
+            added.push(*principal_id);
+        }
+    }
+    // One history entry per binding, however many principals name a channel.
+    if let Some(first) = added.first() {
+        let detail = binding_detail(&mut tx, *first).await?;
         record_revision(&mut tx, role_id, Some(actor), "binding_added", detail).await?;
     }
     tx.commit().await?;
-    Ok(inserted)
+    Ok(!added.is_empty())
 }
 
-/// Removes the role from a principal.
+/// Removes the role from a surface principal (and every sibling principal
+/// naming the same Slack channel).
 pub async fn remove_role_binding(
     pool: &PgPool,
     role_id: i64,
@@ -1000,20 +1055,30 @@ pub async fn remove_role_binding(
         .ok_or_else(model::Principal::not_found)?;
     let mut tx = pool.begin().await?;
     lock_role(&mut tx, role_id).await?;
-    let deleted = sqlx::query(
+    // Unbinding a channel unbinds every principal that names it.
+    let mut removed: Vec<i64> = sqlx::query_scalar(
         "DELETE FROM principal_roles pr USING principals p \
-         WHERE pr.principal_id = p.id AND p.id = $1 AND pr.role_id = $2 AND p.kind = ANY($3)",
+         WHERE pr.principal_id = p.id AND pr.role_id = $2 AND p.kind = ANY($3) \
+           AND p.id IN ( \
+             SELECT $1 UNION SELECT sibling.id FROM principals me \
+             JOIN principals sibling ON sibling.kind = 'slack_channel' \
+               AND sibling.slack_channel_id = me.slack_channel_id \
+             WHERE me.id = $1 AND me.kind = 'slack_channel' \
+               AND NULLIF(trim(me.slack_channel_id), '') IS NOT NULL) \
+         RETURNING pr.principal_id",
     )
     .bind(principal_id)
     .bind(role_id)
     .bind(SURFACE_KINDS)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if deleted == 0 {
+    .fetch_all(&mut *tx)
+    .await?;
+    if !removed.contains(&principal_id) {
         return Err(model::PrincipalRole::not_found().into());
     }
-    invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
+    removed.sort_unstable();
+    for removed_id in removed {
+        invalidate::invalidate(&mut tx, Scope::Principal(removed_id)).await?;
+    }
     let detail = binding_detail(&mut tx, principal_id).await?;
     record_revision(&mut tx, role_id, Some(actor), "binding_removed", detail).await?;
     tx.commit().await?;
@@ -1054,6 +1119,23 @@ struct BindingRow {
     kind: String,
     slack_channel_id: Option<String>,
     slack_channel_name: Option<String>,
+}
+
+/// One row per Slack channel: a channel named by several principals is listed
+/// once, by the first of them.
+fn dedup_channels(bindings: Vec<BindingRow>) -> Vec<BindingRow> {
+    let mut seen = std::collections::HashSet::new();
+    bindings
+        .into_iter()
+        .filter(
+            |binding| match (binding.kind.as_str(), &binding.slack_channel_id) {
+                ("slack_channel", Some(channel)) if !channel.trim().is_empty() => {
+                    seen.insert(channel.clone())
+                }
+                _ => true,
+            },
+        )
+        .collect()
 }
 
 pub async fn show_role_profile(
@@ -1114,7 +1196,7 @@ pub async fn show_role_profile(
                 owned: skill.owned,
             })
             .collect(),
-        bindings: bindings
+        bindings: dedup_channels(bindings)
             .into_iter()
             .map(|binding| RoleBindingPayload {
                 principal_id: model::Principal::oid(binding.id),

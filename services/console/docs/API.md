@@ -2151,8 +2151,8 @@ Creation derives an omitted slug from the name. Member entries include
 | `GET` | `/role_profiles/:id/skills/:skill_id` | Active user | Role-owned skill with its instructions. |
 | `POST` | `/role_profiles/:id/skills` | Admin | Create and link a role-owned skill with `name`, `description`, and `instructions`. Returns `201`. |
 | `PATCH` | `/role_profiles/:id/skills/:skill_id` | Admin | Edit a role-owned skill. Pass its current `lock_version` to detect concurrent edits. |
-| `POST` | `/role_profiles/:id/bindings` | Admin | Bind a runtime surface by exactly one of `slack_channel_id` or `principal_id`. Returns the role with `201`. |
-| `DELETE` | `/role_profiles/:id/bindings/:principal_id` | Admin | Remove the surface binding by principal OID. Returns `204`. |
+| `POST` | `/role_profiles/:id/bindings` | Admin | Bind a runtime surface by exactly one of `slack_channel_id` (binds every principal for that channel, creating the ingress principal if none exists yet) or `principal_id`. Returns the role with `201`. |
+| `DELETE` | `/role_profiles/:id/bindings/:principal_id` | Admin | Remove the surface binding by principal OID (and every sibling principal for that Slack channel). Returns `204`. |
 | `GET` | `/role_profiles/:id/grants` | Active user | List grants with grantable secret metadata. |
 | `POST` | `/role_profiles/:id/grants` | Admin | Attach a static secret by `static_secret_id`. Returns `201`. |
 | `DELETE` | `/role_profiles/:id/grants/:grant_id` | Admin | Revoke a grant belonging to the role. Returns `204`. |

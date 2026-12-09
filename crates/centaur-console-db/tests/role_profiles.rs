@@ -7,13 +7,16 @@
 use centaur_console_db::areas::automation::{
     SkillsTab, catalog_skill, editable_skill, list_skills, role_linked_skill,
 };
-use centaur_console_db::areas::principals::{PrincipalError, delete_role_with_actor};
+use centaur_console_db::areas::principals::{
+    PrincipalError, PrincipalWrite, delete_role_with_actor, upsert_principal,
+};
 use centaur_console_db::areas::role_profiles::{
     RoleBindingWrite, RoleProfileWrite, RoleSkillDraft, add_role_binding, create_role_profile,
     create_role_skill, remove_role_binding, role_history, session_role_profile, show_role_profile,
     show_role_skill, update_role_profile, update_role_skill,
 };
-use centaur_console_db::model::{ConsoleModel, Principal, Role, Skill};
+use centaur_console_db::areas::teams::{TeamWrite, create_team, show_team};
+use centaur_console_db::model::{ConsoleModel, Principal, Role, Skill, Team};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -139,9 +142,10 @@ async fn role_bindings_only_mutate_surface_principal_assignments() {
     assert_eq!(assignments, 0);
 
     for body in [
+        json!({}),
         json!({ "email": fx.email("admin") }),
         json!({ "slack_channel_id": channel, "principal_id": Principal::oid(surface) }),
-        json!({ "slack_channel_id": "CNOTREGISTERED" }),
+        json!({ "slack_channel_id": "not-a-channel" }),
     ] {
         assert!(matches!(
             add_role_binding(&fx.pool, role, &binding(body), admin).await,
@@ -538,4 +542,126 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
         Some(fx.email("creator").as_str())
     );
     assert_eq!(history.last().unwrap().action, "created");
+}
+
+async fn role_holders(pool: &PgPool, role: i64, principals: &[i64]) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT principal_id FROM principal_roles WHERE role_id = $1 \
+         AND principal_id = ANY($2) ORDER BY principal_id",
+    )
+    .bind(role)
+    .bind(principals)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_channel_binding_covers_every_principal_for_the_channel() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let creator = fx.user("creator").await;
+    fx.console_principal(creator).await;
+    let team_write: TeamWrite = serde_json::from_value(json!({
+        "name": format!("Checkout Team {}", fx.unique),
+        "slug": format!("checkout-{}", &fx.unique[..10]),
+    }))
+    .unwrap();
+    let team = create_team(&fx.pool, &team_write, creator).await.unwrap();
+    let team_id = team.team.id;
+    let role = fx
+        .role(
+            creator,
+            json!({ "name": "Checkout", "team_id": Team::oid(team_id) }),
+        )
+        .await;
+
+    // Two principals name one channel (with and without the workspace).
+    let channel = format!("C{}", fx.unique[..10].to_uppercase());
+    let scoped = fx
+        .slack_principal("scoped", "slack_channel", "", Some(&channel), creator)
+        .await;
+    let plain = fx
+        .slack_principal("plain", "slack_channel", "", Some(&channel), creator)
+        .await;
+    add_role_binding(
+        &fx.pool,
+        role,
+        &binding(json!({ "slack_channel_id": channel.to_lowercase() })),
+        creator,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        role_holders(&fx.pool, role, &[scoped, plain]).await,
+        [scoped, plain]
+    );
+    let profile = show_role_profile(&fx.pool, role, None).await.unwrap();
+    let listed = profile
+        .bindings
+        .iter()
+        .filter(|entry| entry.slack_channel_id.as_deref() == Some(channel.as_str()))
+        .count();
+    assert_eq!(listed, 1, "the channel is listed once");
+    let team_detail = show_team(&fx.pool, team_id, None).await.unwrap();
+    assert_eq!(
+        team_detail.roles[0].binding_count, 1,
+        "team role binding_count deduplicates principals for one channel"
+    );
+
+    // A principal the ingress creates later for the channel takes the role.
+    let write: PrincipalWrite = serde_json::from_value(json!({
+        "foreign_id": format!("late-{}", fx.unique),
+        "kind": "slack_channel",
+        "slack_channel_id": channel,
+    }))
+    .unwrap();
+    let (late, _) = upsert_principal(&fx.pool, &format!("late-{}", fx.unique), &write, creator)
+        .await
+        .unwrap();
+    let late = late.row.id;
+    assert_eq!(role_holders(&fx.pool, role, &[late]).await, [late]);
+
+    // Unbinding through any of them unbinds all of them.
+    remove_role_binding(&fx.pool, role, &Principal::oid(plain), creator)
+        .await
+        .unwrap();
+    assert!(
+        role_holders(&fx.pool, role, &[scoped, plain, late])
+            .await
+            .is_empty()
+    );
+
+    // A channel the agent has not been used in gets the principal the Slack
+    // ingress will look up.
+    let fresh = format!("C{}", fx.unique[6..16].to_uppercase());
+    add_role_binding(
+        &fx.pool,
+        role,
+        &binding(json!({ "slack_channel_id": fresh })),
+        creator,
+    )
+    .await
+    .unwrap();
+    let created: i64 = sqlx::query_scalar(
+        "SELECT id FROM principals WHERE foreign_id = $1 AND kind = 'slack_channel' \
+         AND slack_channel_id = $2",
+    )
+    .bind(format!("slack-channel-{}", fresh.to_lowercase()))
+    .bind(&fresh)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(role_holders(&fx.pool, role, &[created]).await, [created]);
+
+    let error = add_role_binding(
+        &fx.pool,
+        role,
+        &binding(json!({ "slack_channel_id": "general" })),
+        creator,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PrincipalError::Validation(_)));
 }

@@ -164,7 +164,11 @@ pub async fn show_team(pool: &PgPool, id: i64, viewer_id: Option<i64>) -> Result
     let roles: Vec<TeamRole> = sqlx::query_as(
         "SELECT r.id, r.name, rs.description, rs.harness, rs.model, rs.reasoning_effort, \
                 (SELECT count(*) FROM role_skills s WHERE s.role_id = r.id) AS skill_count, \
-                (SELECT count(*) FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id \
+                (SELECT count(DISTINCT CASE \
+                    WHEN p.kind = 'slack_channel' AND NULLIF(trim(p.slack_channel_id), '') IS NOT NULL \
+                    THEN 'slack_channel:' || p.slack_channel_id \
+                    ELSE 'principal:' || p.id::text \
+                 END) FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id \
                  WHERE pr.role_id = r.id AND p.kind = ANY($2)) AS binding_count \
          FROM roles r LEFT JOIN role_settings rs ON rs.role_id = r.id \
          WHERE r.team_id = $1 ORDER BY r.name NULLS LAST, r.id",

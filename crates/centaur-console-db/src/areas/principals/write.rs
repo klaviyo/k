@@ -429,6 +429,24 @@ async fn assign_default_roles(conn: &mut PgConnection, principal_id: i64) -> Res
     .bind(timestamp::now())
     .execute(&mut *conn)
     .await?;
+    // One Slack channel can be named by more than one principal (with and
+    // without its workspace in the foreign id, depending on the thread-key
+    // format the ingress used). A new one takes the roles the channel's other
+    // principals already hold, so a role bound to the channel keeps applying.
+    sqlx::query(
+        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+         SELECT DISTINCT me.id, pr.role_id, $2::timestamp, $2::timestamp FROM principals me \
+         JOIN principals sibling ON sibling.kind = 'slack_channel' AND sibling.id <> me.id \
+           AND sibling.slack_channel_id = me.slack_channel_id \
+         JOIN principal_roles pr ON pr.principal_id = sibling.id \
+         WHERE me.id = $1 AND me.kind = 'slack_channel' \
+           AND NULLIF(trim(me.slack_channel_id), '') IS NOT NULL \
+         ON CONFLICT (principal_id, role_id) DO NOTHING",
+    )
+    .bind(principal_id)
+    .bind(timestamp::now())
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

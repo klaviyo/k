@@ -411,8 +411,10 @@ async fn a_session_takes_settings_from_one_role_and_skills_from_all() {
     let profile = session_role_profile(&fx.pool, &foreign_id).await.unwrap();
     assert_eq!(profile.model.as_deref(), Some("newer-model"));
     assert_eq!(profile.skills.len(), 3);
+    // Channel ids are unique per principal, so the id must differ between runs.
+    let bare_channel = format!("C{}", fx.unique[6..16].to_uppercase());
     let bare = fx
-        .slack_principal("bare", "slack_channel", "", Some("C0BARE00001"), admin)
+        .slack_principal("bare", "slack_channel", "", Some(&bare_channel), admin)
         .await;
     let profile = session_role_profile(&fx.pool, &Principal::oid(bare))
         .await

@@ -2244,7 +2244,7 @@ Console operator accounts, addressed by `usr_…` oid. Admin-only.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/v1/console/users` | Every user, unpaginated, admins first then by email. Optional `status` (`pending`, `active`, `disabled`; anything else returns `400`). |
+| `GET` | `/api/v1/console/users` | Every user, unpaginated, admins first then by email. Each user carries `teams`, the teams they belong to (`id`, `slug`, `name`), ordered by name. Optional `status` (`pending`, `active`, `disabled`; anything else returns `400`). |
 | `POST` | `/api/v1/console/users/:id/approve` | Activate a pending user and record the approver. |
 | `POST` | `/api/v1/console/users/:id/disable` | Revoke access: revokes the user's MCP OAuth refresh tokens, stops their API keys, and signs out their console session on its next request. Your own account returns `422` (`"You can't disable your own account."`, `details.reason = "self"`). |
 | `POST` | `/api/v1/console/users/:id/promote` | Make the user an admin; also activates the account. |

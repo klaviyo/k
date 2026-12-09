@@ -11,7 +11,8 @@ import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { UserTypeahead } from "@/components/user-typeahead";
+import { useUsers } from "@/features/admin/api";
 import { errorMessage } from "@/lib/api";
 import { useSubmit } from "@/lib/use-submit";
 
@@ -124,7 +125,6 @@ function TeamDetail({ id }: { id: string }) {
 
 function Members({ team, admin }: { team: Team; admin: boolean }) {
   const qc = useQueryClient();
-  const [email, setEmail] = useState("");
   const add = useSubmit((address: string) => addTeamMember(qc, team.id, address));
   const remove = useSubmit((id: string) => removeTeamMember(qc, team.id, id));
 
@@ -160,31 +160,37 @@ function Members({ team, admin }: { team: Team; admin: boolean }) {
           ))}
         </ul>
       )}
-      {admin && (
-        <form
-          className="flex max-w-lg flex-wrap items-center gap-2"
-          onSubmit={async (event) => {
-            event.preventDefault();
-            try {
-              await add.run(email.trim());
-              setEmail("");
-            } catch {
-              // The section displays the API error above.
-            }
-          }}
-        >
-          <Input
-            type="email"
-            className="min-w-44 flex-1"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            aria-label="Console user email"
-            placeholder="teammate@example.com"
-            required
-          />
-          <Button type="submit" variant="outline" disabled={add.pending || !email.trim()}>Add member</Button>
-        </form>
-      )}
+      {admin && <AddMember team={team} onAdd={(email) => add.run(email).catch(() => undefined)} />}
     </Card>
+  );
+}
+
+/** Search active Console users who are not on the team yet; picking one adds them. */
+function AddMember({ team, onAdd }: { team: Team; onAdd: (email: string) => void }) {
+  const users = useUsers();
+  const members = new Set(team.members.map((member) => member.user_id));
+  const candidates = (users.data ?? []).filter((user) => user.status === "active" && !members.has(user.id));
+  const options = candidates.map((user) => ({
+    id: user.id,
+    label: user.name ? `${user.name} (${user.email})` : user.email,
+    searchText: `${user.name ?? ""} ${user.email}`.toLowerCase(),
+  }));
+  const emails = new Map(candidates.map((user) => [user.id, user.email]));
+
+  return (
+    <div className="max-w-lg space-y-1">
+      {users.isError ? <ErrorAlert>Could not load Console users: {errorMessage(users.error)}</ErrorAlert> : null}
+      <UserTypeahead
+        options={options}
+        value={[]}
+        showSelected={false}
+        onChange={(ids) => {
+          const email = emails.get(ids[ids.length - 1] ?? "");
+          if (email) onAdd(email);
+        }}
+        label="Add member"
+        placeholder={users.isLoading ? "Loading Console users…" : "Add a member by name or email"}
+      />
+    </div>
   );
 }

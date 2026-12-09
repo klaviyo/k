@@ -91,6 +91,7 @@ function refreshMembers(qc: QueryClient, id: string) {
     qc.invalidateQueries({ queryKey: teamKeys.detail(id) }),
     qc.invalidateQueries({ queryKey: teamKeys.lists() }),
     qc.invalidateQueries({ queryKey: sharedKeys.me }),
+    qc.invalidateQueries({ queryKey: ["admin", "list", { resource: "users" }] }),
   ]);
 }
 

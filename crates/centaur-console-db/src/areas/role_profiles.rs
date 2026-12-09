@@ -12,7 +12,6 @@ use crate::areas::principals::{
     PrincipalError, PrincipalWrite, ROLE_COLUMNS, Result, RoleRow, present, upsert_principal,
 };
 use crate::areas::teams::{RoleTeamSummary, team_summary};
-use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
 
@@ -637,7 +636,6 @@ pub async fn create_role_skill(
             json!({ "skill_id": skill.oid(), "name": skill.name }),
         )
         .await?;
-        invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
         tx.commit().await?;
         Result::Ok(())
     };
@@ -679,7 +677,6 @@ pub async fn update_role_skill(
         json!({ "skill_id": updated.oid(), "name": updated.name }),
     )
     .await?;
-    invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
     tx.commit().await?;
     Ok(updated.into())
 }
@@ -871,9 +868,6 @@ pub async fn update_role_profile(
             json!({ "changed": changed, "before": before, "after": after }),
         )
         .await?;
-        if changed.iter().any(|key| key != "team_id") {
-            invalidate::invalidate(&mut tx, Scope::Role(role_id)).await?;
-        }
     }
     tx.commit().await?;
     show_role_profile(pool, role_id, None).await
@@ -1002,7 +996,6 @@ pub async fn add_role_binding(
         .rows_affected()
             == 1;
         if inserted {
-            invalidate::invalidate(&mut tx, Scope::Principal(*principal_id)).await?;
             added.push(*principal_id);
         }
     }
@@ -1046,10 +1039,6 @@ pub async fn remove_role_binding(
     .await?;
     if !removed.contains(&principal_id) {
         return Err(model::PrincipalRole::not_found().into());
-    }
-    removed.sort_unstable();
-    for removed_id in removed {
-        invalidate::invalidate(&mut tx, Scope::Principal(removed_id)).await?;
     }
     let detail = binding_detail(&mut tx, principal_id).await?;
     record_revision(&mut tx, role_id, Some(actor), "binding_removed", detail).await?;

@@ -7,7 +7,6 @@ use sqlx::postgres::PgConnection;
 use time::PrimitiveDateTime;
 
 use crate::areas::principals::{PrincipalError, Result as WriteResult};
-use crate::invalidate::{self, Scope};
 use crate::model::{ConsoleModel, SystemSetting as SystemSettingModel};
 use crate::write;
 use crate::{FieldErrors, Result};
@@ -234,7 +233,6 @@ async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Wr
         .bind(role_id)
         .execute(&mut *connection)
         .await?;
-        invalidate::invalidate(&mut *connection, Scope::Role(role_id)).await?;
     }
     Ok(())
 }

@@ -29,19 +29,13 @@ ALTER TABLE public.roles
 CREATE INDEX idx_roles_team_id ON public.roles (team_id) WHERE team_id IS NOT NULL;
 
 -- Remove any non-surface human principal assignments left behind by the old
--- member-managed role flow before stripping the label, and invalidate those
--- principals' cached proxy sync configs.
-WITH removed AS (
-    DELETE FROM public.principal_roles pr
-    USING public.roles r, public.principals p
-    WHERE pr.role_id = r.id
-      AND pr.principal_id = p.id
-      AND r.labels->>'managed-by' = 'members'
-      AND p.kind NOT IN ('slack_channel', 'discord_channel', 'teams_conversation', 'linear_issue')
-    RETURNING pr.principal_id
-)
-UPDATE public.principals
-SET sync_config_cache_version = sync_config_cache_version + 1
-WHERE id IN (SELECT DISTINCT principal_id FROM removed);
+-- member-managed role flow before stripping the label. Cache invalidation is
+-- handled by the principal_roles trigger from 0010_sync_config_cache_triggers.
+DELETE FROM public.principal_roles pr
+USING public.roles r, public.principals p
+WHERE pr.role_id = r.id
+  AND pr.principal_id = p.id
+  AND r.labels->>'managed-by' = 'members'
+  AND p.kind NOT IN ('slack_channel', 'discord_channel', 'teams_conversation', 'linear_issue');
 
 UPDATE public.roles SET labels = labels - 'managed-by' WHERE labels->>'managed-by' = 'members';

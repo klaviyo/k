@@ -36,8 +36,6 @@ pub const ROLE_DESCRIPTION_MAX_CHARS: usize = 2000;
 pub const ROLE_MODEL_MAX_CHARS: usize = 128;
 pub const ROLE_REPOS_MAX: usize = 50;
 pub const ROLE_SKILLS_MAX: usize = 50;
-/// The most skill text a role gives an agent in full at session start.
-pub const ROLE_ALWAYS_APPLY_MAX_BYTES: usize = 64 * 1024;
 
 /// Principals that represent a shared surface.
 pub(super) const SURFACE_KINDS: &[&str] = &[
@@ -105,7 +103,6 @@ pub struct RoleSkillPayload {
     pub name: String,
     pub description: String,
     pub visibility: String,
-    pub always_apply: bool,
     pub archived: bool,
     /// Whether the skill belongs to this role, rather than being a catalog
     /// skill the role links to.
@@ -182,8 +179,6 @@ fn repos_from(value: &Value) -> Vec<String> {
 pub struct RoleSkillWrite {
     /// The skill's `skl_...` id.
     pub id: String,
-    #[serde(default)]
-    pub always_apply: bool,
 }
 
 /// Body of a role profile create or update. An absent field is left alone; a
@@ -383,7 +378,6 @@ struct LinkedSkillRow {
     name: String,
     description: String,
     visibility: String,
-    always_apply: bool,
     archived: bool,
     owned: bool,
 }
@@ -391,7 +385,7 @@ struct LinkedSkillRow {
 async fn linked_skills(conn: &mut PgConnection, role_id: i64) -> Result<Vec<LinkedSkillRow>> {
     Ok(sqlx::query_as(
         "SELECT skills.id, skills.name, skills.description, skills.visibility, \
-                rs.always_apply, skills.archived_at IS NOT NULL AS archived, \
+                skills.archived_at IS NOT NULL AS archived, \
                 COALESCE(skills.role_id = rs.role_id, false) AS owned \
          FROM role_skills rs JOIN skills ON skills.id = rs.skill_id \
          WHERE rs.role_id = $1 ORDER BY skills.name ASC, skills.id ASC",
@@ -422,18 +416,17 @@ async fn replace_skills(
             .bind(role_id)
             .fetch_all(&mut *conn)
             .await?;
-    let mut wanted: Vec<(i64, bool)> = Vec::new();
-    let mut always_bytes: usize = 0;
+    let mut wanted: Vec<i64> = Vec::new();
     for skill in skills {
         let Some(id) = model::Skill::decode_oid(skill.id.trim()) else {
             errors.add("skills", format!("{:?} is not a skill id", skill.id));
             continue;
         };
-        if wanted.iter().any(|(existing, _)| *existing == id) {
+        if wanted.contains(&id) {
             continue;
         }
-        let row: Option<(bool, i32)> = sqlx::query_as(
-            "SELECT (role_id IS NOT NULL AND role_id <> $2), octet_length(content) \
+        let foreign_owned: Option<bool> = sqlx::query_scalar(
+            "SELECT (role_id IS NOT NULL AND role_id <> $2) \
              FROM skills WHERE id = $1 AND archived_at IS NULL",
         )
         .bind(id)
@@ -441,57 +434,37 @@ async fn replace_skills(
         .fetch_optional(&mut *conn)
         .await?;
         let already_linked = existing.contains(&id);
-        match row {
-            None if already_linked => wanted.push((id, skill.always_apply)),
-            None => errors.add("skills", format!("{:?} was not found", skill.id)),
-            Some((foreign_owned, bytes)) => {
-                if foreign_owned {
-                    errors.add("skills", format!("{:?} was not found", skill.id));
-                    continue;
-                }
-                if skill.always_apply {
-                    always_bytes += usize::try_from(bytes).unwrap_or(0);
-                }
-                wanted.push((id, skill.always_apply));
-            }
+        match foreign_owned {
+            None if already_linked => wanted.push(id),
+            None | Some(true) => errors.add("skills", format!("{:?} was not found", skill.id)),
+            Some(false) => wanted.push(id),
         }
-    }
-    if always_bytes > ROLE_ALWAYS_APPLY_MAX_BYTES {
-        errors.add(
-            "skills",
-            format!(
-                "always-applied skills add up to {always_bytes} bytes \
-                 (maximum is {ROLE_ALWAYS_APPLY_MAX_BYTES})"
-            ),
-        );
     }
     if !errors.is_empty() {
         return Err(errors.into());
     }
-    let ids: Vec<i64> = wanted.iter().map(|(id, _)| *id).collect();
     sqlx::query(
         "UPDATE skills SET archived_at = now(), updated_at = now(), \
              lock_version = lock_version + 1 \
          WHERE role_id = $1 AND archived_at IS NULL AND NOT (id = ANY($2))",
     )
     .bind(role_id)
-    .bind(&ids)
+    .bind(&wanted)
     .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM role_skills WHERE role_id = $1 AND NOT (skill_id = ANY($2))")
         .bind(role_id)
-        .bind(&ids)
+        .bind(&wanted)
         .execute(&mut *conn)
         .await?;
-    for (skill_id, always_apply) in wanted {
+    for skill_id in wanted {
         sqlx::query(
-            "INSERT INTO role_skills (role_id, skill_id, always_apply, created_by_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (role_id, skill_id) DO UPDATE SET always_apply = EXCLUDED.always_apply",
+            "INSERT INTO role_skills (role_id, skill_id, created_by_id, created_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (role_id, skill_id) DO NOTHING",
         )
         .bind(role_id)
         .bind(skill_id)
-        .bind(always_apply)
         .bind(actor)
         .bind(timestamp::now())
         .execute(&mut *conn)
@@ -642,8 +615,8 @@ pub async fn create_role_skill(
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO role_skills (role_id, skill_id, always_apply, created_by_id, created_at) \
-             VALUES ($1, $2, false, $3, $4)",
+            "INSERT INTO role_skills (role_id, skill_id, created_by_id, created_at) \
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(role_id)
         .bind(skill.id)
@@ -766,7 +739,6 @@ async fn snapshot(
         "skills": skills.iter().map(|skill| json!({
             "id": model::Skill::oid(skill.id),
             "name": skill.name,
-            "always_apply": skill.always_apply,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1191,7 +1163,6 @@ pub async fn show_role_profile(
                 name: skill.name,
                 description: skill.description,
                 visibility: skill.visibility,
-                always_apply: skill.always_apply,
                 archived: skill.archived,
                 owned: skill.owned,
             })
@@ -1278,8 +1249,6 @@ pub async fn attachable_secrets(pool: &PgPool) -> Result<Vec<AttachableSecretPay
 pub struct SessionRoleSkill {
     pub name: String,
     pub description: String,
-    /// The skill's text, present when the role always applies it.
-    pub content: Option<String>,
 }
 
 /// What a principal's roles contribute to a session that runs as it.
@@ -1356,13 +1325,12 @@ pub async fn session_role_profile(
         profile.reasoning_effort = reasoning_effort;
         profile.repos = repos_from(&repos);
     }
-    let skills: Vec<(String, String, bool, String)> = sqlx::query_as(
-        "SELECT skills.name, skills.description, bool_or(rs.always_apply), skills.content \
+    let skills: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT skills.id, skills.name, skills.description \
          FROM role_skills rs JOIN skills ON skills.id = rs.skill_id \
          JOIN roles ON roles.id = rs.role_id \
          WHERE skills.archived_at IS NULL AND (roles.assign_by_default OR roles.id IN \
            (SELECT role_id FROM principal_roles WHERE principal_id = $1)) \
-         GROUP BY skills.id, skills.name, skills.description, skills.content \
          ORDER BY skills.name ASC, skills.id ASC",
     )
     .bind(principal_id)
@@ -1370,13 +1338,7 @@ pub async fn session_role_profile(
     .await?;
     profile.skills = skills
         .into_iter()
-        .map(
-            |(name, description, always_apply, content)| SessionRoleSkill {
-                name,
-                description,
-                content: always_apply.then_some(content),
-            },
-        )
+        .map(|(_, name, description)| SessionRoleSkill { name, description })
         .collect();
     Ok(profile)
 }

@@ -1995,11 +1995,10 @@ impl SessionRuntime {
                 ),
                 None => input_lines,
             };
-            let persona_model = role_profile
+            let role_model = role_profile
                 .as_ref()
                 .and_then(|profile| profile.model.as_deref())
-                .filter(|model| !model.trim().is_empty())
-                .or(persona_model);
+                .filter(|model| !model.trim().is_empty());
 
             let claim = if let Some(execution_id) = persisted_execution_id {
                 span.record("centaur.execution_id", execution_id);
@@ -2016,6 +2015,7 @@ impl SessionRuntime {
                             idle_timeout_ms,
                             max_duration_ms,
                             persona_model,
+                            role_model,
                         ),
                         persisted_request.expect("new executions have a persisted request"),
                     )
@@ -2301,17 +2301,17 @@ impl SessionRuntime {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
-        // The persisted request keeps the caller's lines; the driver pins
-        // them to the role's or persona's model when it writes them to the
+        // The persisted request keeps the caller's lines; the driver applies
+        // any persona pin or role default model when it writes them to the
         // sandbox.
         let role_profile = self
             .role_profile(thread_key, session.iron_control_principal.as_deref())
             .await;
-        let persona_model = role_profile
+        let persona_model = self.persona_model(&session);
+        let role_model = role_profile
             .as_ref()
             .and_then(|profile| profile.model.as_deref())
-            .filter(|model| !model.trim().is_empty())
-            .or_else(|| self.persona_model(&session));
+            .filter(|model| !model.trim().is_empty());
 
         let request = persisted_execute_request(&input)?;
         let execution = self
@@ -2324,6 +2324,7 @@ impl SessionRuntime {
                     input.idle_timeout_ms,
                     input.max_duration_ms,
                     persona_model,
+                    role_model,
                 ),
                 request,
             )
@@ -2375,7 +2376,20 @@ impl SessionRuntime {
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
         let resolved_bot = self.brain_bot_config(thread_key, session).await?;
+        let role_profile = self
+            .role_profile(thread_key, session.iron_control_principal.as_deref())
+            .await;
+        let role_model = role_profile
+            .as_ref()
+            .and_then(|profile| profile.model.as_deref())
+            .filter(|m| !m.trim().is_empty());
+        let role_reasoning = role_profile
+            .as_ref()
+            .and_then(|profile| profile.reasoning_effort.as_deref())
+            .filter(|r| !r.trim().is_empty());
         let line = folded.into_iter().next().expect("exactly one input line");
+        // Precedence: named-bot pin > explicit caller model > role default >
+        // principal default-bot default (file persona pins override caller).
         let line = match resolved_bot.as_ref() {
             Some((bot, true)) => {
                 let pinned_model = bot
@@ -2396,27 +2410,13 @@ impl SessionRuntime {
                     .as_deref()
                     .filter(|t| !t.trim().is_empty());
                 let line = input_line_with_pins(line, self.persona_model(session), None, true);
+                let line = input_line_with_pins(line, role_model, role_reasoning, false);
                 input_line_with_pins(line, default_model, default_thinking, false)
             }
-            None => input_line_with_pins(line, self.persona_model(session), None, true),
-        };
-        // A named bot's own pins win; otherwise the role's settings apply.
-        let role_profile = self
-            .role_profile(thread_key, session.iron_control_principal.as_deref())
-            .await;
-        let line = match role_profile.as_ref() {
-            Some(profile) if !matches!(resolved_bot.as_ref(), Some((_, true))) => {
-                input_line_with_pins(
-                    line,
-                    profile.model.as_deref().filter(|m| !m.trim().is_empty()),
-                    profile
-                        .reasoning_effort
-                        .as_deref()
-                        .filter(|r| !r.trim().is_empty()),
-                    true,
-                )
+            None => {
+                let line = input_line_with_pins(line, self.persona_model(session), None, true);
+                input_line_with_pins(line, role_model, role_reasoning, false)
             }
-            _ => line,
         };
         let role_prompt = role_profile.as_ref().and_then(RoleRunProfile::instructions);
         let line = input_line_with_session_context(
@@ -6683,10 +6683,11 @@ fn add_role_metadata(metadata: &mut Value, profile: &RoleRunProfile) {
 }
 
 /// Applies a role's run settings to a sandbox turn's input lines. The role's
-/// model and reasoning effort are pinned the way a persona's model is. On the
-/// session's first turn the role's instructions lead the first user message:
-/// the sandbox's system prompt is composed before the session is known, so a
-/// turn note is how session-specific instructions reach the agent.
+/// model and reasoning effort act as defaults when the user turn does not
+/// specify a model (explicit `--model` overrides win). On the session's first
+/// turn the role's instructions lead the first user message: the sandbox's
+/// system prompt is composed before the session is known, so a turn note is
+/// how session-specific instructions reach the agent.
 fn input_lines_with_role(
     input_lines: Vec<String>,
     profile: &RoleRunProfile,
@@ -6701,7 +6702,7 @@ fn input_lines_with_role(
     input_lines
         .into_iter()
         .map(|line| {
-            let line = input_line_with_pins(line, model, reasoning, true);
+            let line = input_line_with_pins(line, model, reasoning, false);
             let Some(note) = instructions.as_ref() else {
                 return line;
             };
@@ -7923,12 +7924,23 @@ fn execution_metadata(
     idle_timeout_ms: Option<u64>,
     max_duration_ms: Option<u64>,
     persona_model: Option<&str>,
+    default_model: Option<&str>,
 ) -> Value {
     let mut metadata = default_metadata(metadata);
     if let Value::Object(object) = &mut metadata {
         // A persona-pinned model overrides whatever model the caller recorded.
+        // A role's default model fills in only when the caller did not specify one.
         if let Some(model) = persona_model {
             object.insert("model".to_owned(), json!(model));
+        } else if let Some(model) = default_model {
+            let has_caller_model = object
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|m| !m.is_empty());
+            if !has_caller_model {
+                object.insert("model".to_owned(), json!(model));
+            }
         }
         if let Some(value) = idle_timeout_ms {
             object.insert("idle_timeout_ms".to_owned(), json!(value));
@@ -10057,11 +10069,22 @@ mod tests {
             Some(2_000),
             Some(5_000),
             None,
+            Some("role-default"),
         );
 
         assert_eq!(metadata["source"], "test");
+        assert_eq!(metadata["model"], "role-default");
         assert_eq!(metadata["idle_timeout_ms"], 2_000);
         assert_eq!(metadata["max_duration_ms"], 5_000);
+
+        let explicit = execution_metadata(
+            Some(json!({"model": "caller-explicit"})),
+            None,
+            None,
+            None,
+            Some("role-default"),
+        );
+        assert_eq!(explicit["model"], "caller-explicit");
     }
 
     #[test]
@@ -10601,25 +10624,22 @@ mod tests {
                 RoleRunSkill {
                     name: "runbook".to_owned(),
                     description: "How to triage a payment alert.".to_owned(),
-                    content: Some("Check the ledger first.".to_owned()),
                 },
                 RoleRunSkill {
                     name: "refunds".to_owned(),
                     description: "How refunds are issued.".to_owned(),
-                    content: None,
                 },
             ],
         }
     }
 
     #[test]
-    fn role_instructions_give_applied_skills_in_full_and_list_the_rest() {
+    fn role_instructions_list_repos_and_skills_on_demand() {
         let instructions = role_profile_fixture().instructions().unwrap();
         assert!(instructions.starts_with("[Role: Payments on-call]"));
         assert!(instructions.contains("acme/payments"));
-        assert!(instructions.contains("## runbook\n\nCheck the ledger first."));
+        assert!(instructions.contains("- runbook: How to triage a payment alert."));
         assert!(instructions.contains("- refunds: How refunds are issued."));
-        assert!(!instructions.contains("## refunds"));
 
         let settings_only = RoleRunProfile {
             model: Some("role-model".to_owned()),
@@ -10629,14 +10649,15 @@ mod tests {
     }
 
     #[test]
-    fn role_pins_every_user_turn_and_instructs_only_the_first() {
-        let user = r#"{"type":"user","model":"asked","provider":"p","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+    fn role_defaults_user_turns_without_overriding_explicit_model_and_instructs_only_the_first() {
+        let unpinned = r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+        let explicit = r#"{"type":"user","model":"asked","provider":"p","message":{"content":[{"type":"text","text":"hi"}]}}"#;
         let lines = |first_turn| {
             input_lines_with_role(
                 vec![
                     r#"{"type":"control"}"#.to_owned(),
-                    user.to_owned(),
-                    user.to_owned(),
+                    unpinned.to_owned(),
+                    explicit.to_owned(),
                 ],
                 &role_profile_fixture(),
                 first_turn,
@@ -10659,17 +10680,19 @@ mod tests {
 
         let first = lines(true);
         assert_eq!(first[0], json!({ "type": "control" }));
-        for turn in &first[1..] {
-            assert_eq!(turn["model"], json!("role-model"));
-            assert_eq!(turn["reasoning"], json!("high"));
-            assert_eq!(turn.get("provider"), None);
-        }
+        assert_eq!(first[1]["model"], json!("role-model"));
+        assert_eq!(first[1]["reasoning"], json!("high"));
+        assert_eq!(first[1].get("provider"), None);
+        assert_eq!(first[2]["model"], json!("asked"));
+        assert_eq!(first[2]["provider"], json!("p"));
+        assert_eq!(first[2].get("reasoning"), None);
         assert_eq!(texts(&first[1]).len(), 2);
         assert!(texts(&first[1])[0].starts_with("[Role: Payments on-call]"));
         assert_eq!(texts(&first[2]), ["hi"]);
 
         let later = lines(false);
         assert_eq!(later[1]["model"], json!("role-model"));
+        assert_eq!(later[2]["model"], json!("asked"));
         assert_eq!(texts(&later[1]), ["hi"]);
     }
 

@@ -372,14 +372,11 @@ pub struct RoleRunProfile {
 pub struct RoleRunSkill {
     pub name: String,
     pub description: String,
-    /// The skill's text, present when the role always applies it.
-    pub content: Option<String>,
 }
 
 impl RoleRunProfile {
-    /// The instructions a role adds to a session: its repos, the skills it
-    /// always applies in full, and the names of the others. `None` when the
-    /// role adds none.
+    /// The instructions a role adds to a session: its repos and the names and
+    /// descriptions of its linked skills. `None` when the role adds none.
     pub fn instructions(&self) -> Option<String> {
         let mut sections: Vec<String> = Vec::new();
         if !self.repos.is_empty() {
@@ -388,23 +385,15 @@ impl RoleRunProfile {
                 self.repos.join(", ")
             ));
         }
-        for skill in &self.skills {
-            if let Some(content) = skill.content.as_deref().map(str::trim)
-                && !content.is_empty()
-            {
-                sections.push(format!("## {}\n\n{content}", skill.name));
-            }
-        }
-        let on_demand: Vec<String> = self
+        let skills: Vec<String> = self
             .skills
             .iter()
-            .filter(|skill| skill.content.is_none())
             .map(|skill| format!("- {}: {}", skill.name, skill.description.trim()))
             .collect();
-        if !on_demand.is_empty() {
+        if !skills.is_empty() {
             sections.push(format!(
                 "Console skills for this role, to read when a task calls for one:\n{}",
-                on_demand.join("\n")
+                skills.join("\n")
             ));
         }
         if sections.is_empty() {

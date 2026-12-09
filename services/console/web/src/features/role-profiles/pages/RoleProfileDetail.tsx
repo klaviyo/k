@@ -12,7 +12,6 @@ import { SlackChannelPicker } from "@/components/slack-channel-picker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -275,9 +274,6 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
   );
 }
 
-const ALWAYS_APPLY_HINT =
-  "Always apply: the agent gets the skill's full text at the start of every thread. Otherwise it sees only the name and description, and opens the skill when a task calls for it.";
-
 function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
   const qc = useQueryClient();
   const session = useSession();
@@ -285,10 +281,10 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
   const skillPath = (skill: RoleProfile["skills"][number]) =>
     skill.owned ? `/console/my-roles/${role.id}/skills/${skill.id}` : `/console/skills/${skill.id}`;
 
-  function save(skills: { id: string; always_apply: boolean }[]) {
+  function save(skills: { id: string }[]) {
     return run(() => updateRoleProfile(qc, role.id, { skills }));
   }
-  const current = role.skills.map((skill) => ({ id: skill.id, always_apply: skill.always_apply }));
+  const current = role.skills.map((skill) => ({ id: skill.id }));
 
   return (
     <Card className="space-y-4 p-6">
@@ -310,7 +306,6 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
           </div>
         )}
       </div>
-      {admin && <p className="text-xs text-muted-foreground">{ALWAYS_APPLY_HINT}</p>}
       {role.skills.length === 0 ? (
         <p className="text-sm text-muted-foreground">No skills yet.</p>
       ) : (
@@ -332,21 +327,6 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
                 </div>
                 <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
               </div>
-              {admin ? (
-                <label className="flex items-center gap-2 text-xs whitespace-nowrap" title={ALWAYS_APPLY_HINT}>
-                  <Checkbox
-                    checked={skill.always_apply}
-                    onCheckedChange={(checked) =>
-                      save(
-                        current.map((item) =>
-                          item.id === skill.id ? { ...item, always_apply: checked === true } : item,
-                        ),
-                      )
-                    }
-                  />
-                  Always apply
-                </label>
-              ) : skill.always_apply && <Badge variant="outline">Always apply</Badge>}
               {admin && (skill.owned ? (
                 <>
                   <Button asChild variant="ghost" size="sm">
@@ -385,7 +365,7 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
           open={importing}
           onOpenChange={setImporting}
           linked={role.skills.map((skill) => skill.id)}
-          onImport={(skill) => save([...current, { id: skill.id, always_apply: false }])}
+          onImport={(skill) => save([...current, { id: skill.id }])}
         />
       )}
     </Card>

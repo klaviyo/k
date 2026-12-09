@@ -34,7 +34,6 @@ export interface RoleSkill {
   name: string;
   description: string;
   visibility: "private" | "shared";
-  always_apply: boolean;
   archived: boolean;
   /** The skill belongs to this role, rather than being a catalog skill it links to. */
   owned: boolean;
@@ -92,7 +91,7 @@ export interface RoleProfileInput {
   model?: string | null;
   reasoning_effort?: string | null;
   repos?: string[];
-  skills?: { id: string; always_apply: boolean }[];
+  skills?: { id: string }[];
 }
 
 export interface RoleBindingInput {

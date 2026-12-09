@@ -292,7 +292,7 @@ async fn a_session_takes_settings_from_one_role_and_skills_from_all() {
                 "name": "Newer",
                 "harness": "claudecode",
                 "model": "newer-model",
-                "skills": [{ "id": applied, "always_apply": true }, { "id": listed }],
+                "skills": [{ "id": applied }, { "id": listed }],
             }),
         )
         .await;
@@ -317,20 +317,12 @@ async fn a_session_takes_settings_from_one_role_and_skills_from_all() {
         assert_eq!(profile.role_name.as_deref(), Some("Newer"));
         assert_eq!(profile.harness.as_deref(), Some("claudecode"));
         assert_eq!(profile.model.as_deref(), Some("newer-model"));
-        let skills: Vec<(&str, Option<&str>)> = profile
+        let skills: Vec<&str> = profile
             .skills
             .iter()
-            .map(|skill| {
-                (
-                    skill.name.split('-').next().unwrap(),
-                    skill.content.as_deref(),
-                )
-            })
+            .map(|skill| skill.name.split('-').next().unwrap())
             .collect();
-        assert_eq!(
-            skills,
-            [("applied", Some("Always do this.")), ("listed", None)]
-        );
+        assert_eq!(skills, ["applied", "listed"]);
     }
 
     // A default role reaches a principal that was never assigned it, and its
@@ -389,7 +381,6 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
         .unwrap();
     assert_eq!(profile.skills.len(), 1);
     assert!(profile.skills[0].owned);
-    assert!(!profile.skills[0].always_apply);
 
     // Not in the catalog for anyone, its author included, and not editable
     // through the skills area.

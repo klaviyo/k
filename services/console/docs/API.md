@@ -2162,8 +2162,8 @@ Creation derives an omitted slug from the name. Member entries include
 
 Role settings are `description`, `harness`, `model`, `reasoning_effort`, and
 `repos`. The `skills` array replaces the stored links with entries containing
-a skill OID in `id` and an optional `always_apply` flag; Console admins may
-link any active shared or private catalog skill by OID. Profile responses
+a skill OID in `id`; Console admins may link any active shared or private
+catalog skill by OID. Profile responses
 include `team` as `{ "id", "slug", "name" }` or `null`. Bindings are limited to
 Slack channels, Discord channels, Teams conversations, and Linear issues.
 A team-owned role cannot be assigned by default, and a default role cannot

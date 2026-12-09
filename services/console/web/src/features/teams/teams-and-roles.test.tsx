@@ -24,7 +24,6 @@ const roleProfileFixture = {
       name: "rollback",
       description: "How to roll back.",
       visibility: "private",
-      always_apply: false,
       archived: false,
       owned: true,
     },

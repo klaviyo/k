@@ -17,13 +17,11 @@ CREATE TABLE public.role_settings (
 );
 
 -- Console skills a role carries. A session whose principal holds the role can
--- read these skills whatever their own visibility; `always_apply` skills are
--- given to the agent in full at the start of the session.
+-- read these skills whatever their own visibility.
 CREATE TABLE public.role_skills (
     id bigserial PRIMARY KEY,
     role_id bigint NOT NULL REFERENCES public.roles(id) ON DELETE CASCADE,
     skill_id bigint NOT NULL REFERENCES public.skills(id) ON DELETE CASCADE,
-    always_apply boolean NOT NULL DEFAULT false,
     created_by_id bigint REFERENCES public.users(id) ON DELETE SET NULL,
     created_at timestamp(6) without time zone NOT NULL DEFAULT now(),
     UNIQUE (role_id, skill_id)

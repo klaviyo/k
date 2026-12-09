@@ -86,18 +86,16 @@ pub async fn load_role_view(pool: &PgPool, id: i64) -> Result<Option<RoleView>> 
 async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<PrincipalView> {
     let direct_permissions = direct_permissions(pool, row.id).await?;
     let roles = principal_roles(pool, row.id).await?;
-    let role_permissions = if roles.is_empty() {
-        Vec::new()
-    } else {
-        let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
-             WHERE role_id = ANY($1) ORDER BY id"
-        )))
-        .bind(&role_ids)
-        .fetch_all(pool)
-        .await?
-    };
+    let role_permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
+         WHERE role_id IN ( \
+             SELECT role_id FROM principal_roles WHERE principal_id = $1 \
+             UNION SELECT id FROM roles WHERE assign_by_default \
+         ) ORDER BY id"
+    )))
+    .bind(row.id)
+    .fetch_all(pool)
+    .await?;
     Ok(PrincipalView {
         row,
         direct_permissions,

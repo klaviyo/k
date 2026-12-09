@@ -13,6 +13,13 @@ WITH candidate_grants AS (
     UNION ALL
 
     SELECT g.*, 1 AS tier
+    FROM roles AS r
+    JOIN grants AS g ON g.role_id = r.id
+    WHERE r.assign_by_default
+
+    UNION ALL
+
+    SELECT g.*, 1 AS tier
     FROM grants AS g
     JOIN static_secrets AS ss ON ss.id = g.static_secret_id
     JOIN broker_credentials AS bc ON bc.id = ss.broker_credential_id

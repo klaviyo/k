@@ -2145,14 +2145,16 @@ Creation derives an omitted slug from the name. Member entries include
 |---|---|---|---|
 | `GET` | `/role_profiles` | Active user | List of visible role profiles. |
 | `GET` | `/role_profiles/:id` | Active user | Role settings, linked skills, bindings, and owning team. |
-| `POST` | `/role_profiles` | Admin | Create with `name`, optional `team_id`, and optional settings and skills. Returns `201`. |
+| `POST` | `/role_profiles` | Admin | Create with `name`, optional `team_id`, and optional settings. Returns `201`. |
 | `PATCH` | `/role_profiles/:id` | Admin | Update supplied fields. Omit `team_id` to preserve ownership, pass a team OID to transfer ownership, or pass `null` to clear it. |
 | `DELETE` | `/role_profiles/:id` | Admin | Delete the role and its assignments and grants. Role-owned skills return to their authors. The deletion is recorded in retained role history. Returns `204`. |
 | `GET` | `/role_profiles/:id/skills/:skill_id` | Active user | Role-owned skill with its instructions. |
 | `POST` | `/role_profiles/:id/skills` | Admin | Create and link a role-owned skill with `name`, `description`, and `instructions`. Returns `201`. |
+| `POST` | `/role_profiles/:id/skills/link` | Admin | Link an active shared catalog skill by `skill_id`. Returns the role with `201`. |
 | `PATCH` | `/role_profiles/:id/skills/:skill_id` | Admin | Edit a role-owned skill. Pass its current `lock_version` to detect concurrent edits. |
-| `POST` | `/role_profiles/:id/bindings` | Admin | Bind a runtime surface by exactly one of `slack_channel_id` (binds every principal for that channel, creating the ingress principal if none exists yet) or `principal_id`. Returns the role with `201`. |
-| `DELETE` | `/role_profiles/:id/bindings/:principal_id` | Admin | Remove the surface binding by principal OID (and every sibling principal for that Slack channel). Returns `204`. |
+| `DELETE` | `/role_profiles/:id/skills/:skill_id` | Admin | Unlink a catalog skill, or archive and remove a role-owned skill. Returns `204`. |
+| `POST` | `/role_profiles/:id/bindings` | Admin | Bind a runtime surface by exactly one of `slack_channel_id` (binds the canonical `slack-channel-<channel_id>` principal, creating it if none exists yet) or `principal_id`. Returns the role with `201`. |
+| `DELETE` | `/role_profiles/:id/bindings/:principal_id` | Admin | Remove the surface binding by principal OID. Returns `204`. |
 | `GET` | `/role_profiles/:id/grants` | Active user | List grants with grantable secret metadata. |
 | `POST` | `/role_profiles/:id/grants` | Admin | Attach a static secret by `static_secret_id`. Returns `201`. |
 | `DELETE` | `/role_profiles/:id/grants/:grant_id` | Admin | Revoke a grant belonging to the role. Returns `204`. |
@@ -2161,13 +2163,13 @@ Creation derives an omitted slug from the name. Member entries include
 | `GET` | `/role_profiles/slack_channel_options` | Admin | Slack channel options, filtered by optional `q`. |
 
 Role settings are `description`, `harness`, `model`, `reasoning_effort`, and
-`repos`. The `skills` array replaces the stored links with entries containing
-a skill OID in `id`; Console admins may link any active shared or private
-catalog skill by OID. Profile responses
-include `team` as `{ "id", "slug", "name" }` or `null`. Bindings are limited to
-Slack channels, Discord channels, Teams conversations, and Linear issues.
-A team-owned role cannot be assigned by default, and a default role cannot
-be assigned a team. Both conflicting writes return `422`.
+`repos`. Linked catalog skills must be active and `shared` (private catalog
+skills cannot be linked; create a role-owned skill for role-scoped
+instructions). Profile responses include `team` as `{ "id", "slug", "name" }`
+or `null`. Bindings are limited to Slack channels, Discord channels, Teams
+conversations, and Linear issues. A team-owned role cannot be assigned by
+default, and a default role cannot be assigned a team. Both conflicting writes
+return `422`.
 
 ### Secrets (all kinds)
 

@@ -19,10 +19,10 @@ use centaur_console_db::{
         },
         role_profiles::{
             RoleBindingWrite, RoleProfileWrite, RoleSkillDraft, add_role_binding,
-            attachable_secrets, create_role_profile, create_role_skill, read_role,
-            record_revision_on, remove_role_binding, role_history, role_is_visible,
-            show_role_profile, show_role_skill, update_role_profile, update_role_skill,
-            visible_role_ids,
+            attachable_secrets, create_role_profile, create_role_skill, link_role_skill, read_role,
+            record_revision_on, remove_role_binding, remove_role_skill, role_history,
+            role_is_visible, show_role_profile, show_role_skill, update_role_profile,
+            update_role_skill, visible_role_ids,
         },
     },
     model::{ConsoleModel, Grant as GrantModel, Role as RoleModel},
@@ -92,13 +92,17 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
             delete(remove_grant_handler),
         )
         .console_admin("/role_profiles/{id}/skills", post(create_skill_handler))
+        .console_admin("/role_profiles/{id}/skills/link", post(link_skill_handler))
         .methods(
             "/role_profiles/{id}/skills/{skill_id}",
-            get(show_skill_handler).patch(update_skill_handler),
+            get(show_skill_handler)
+                .patch(update_skill_handler)
+                .delete(remove_skill_handler),
             [
                 (Method::GET, ConsoleUserAccess),
                 (Method::HEAD, ConsoleUserAccess),
                 (Method::PATCH, ConsoleAdmin),
+                (Method::DELETE, ConsoleAdmin),
             ],
         )
         .console_user("/role_profiles/{id}/history", get(history_handler))
@@ -204,6 +208,24 @@ async fn show_skill_handler(
     Ok(json_data(skill))
 }
 
+#[derive(Deserialize)]
+struct RoleSkillLinkBody {
+    /// A shared catalog skill's `skl_...` id.
+    skill_id: String,
+}
+
+async fn link_skill_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+    ConsoleData(body): ConsoleData<RoleSkillLinkBody>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    link_role_skill(&pool, role_id, &body.skill_id, user.id).await?;
+    Ok(created_data(show_role_profile(&pool, role_id, None).await?))
+}
+
 async fn update_skill_handler(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -214,6 +236,17 @@ async fn update_skill_handler(
     let role_id = decode_role_id(&id)?;
     let skill = update_role_skill(&pool, role_id, &skill_id, &write, user.id).await?;
     Ok(json_data(skill))
+}
+
+async fn remove_skill_handler(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    remove_role_skill(&pool, role_id, &skill_id, user.id).await?;
+    Ok(no_content())
 }
 
 async fn add_binding_handler(

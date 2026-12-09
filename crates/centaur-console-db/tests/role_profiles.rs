@@ -5,15 +5,15 @@
 //! share one database and run in parallel.
 
 use centaur_console_db::areas::automation::{
-    SkillsTab, catalog_skill, editable_skill, list_skills, role_linked_skill,
+    SkillsTab, catalog_skill, editable_skill, list_sandbox_skills, list_skills, prompt_skills,
+    role_linked_skill,
 };
-use centaur_console_db::areas::principals::{
-    PrincipalError, PrincipalWrite, delete_role_with_actor, upsert_principal,
-};
+use centaur_console_db::areas::principals::{PrincipalError, delete_role_with_actor};
 use centaur_console_db::areas::role_profiles::{
     RoleBindingWrite, RoleProfileWrite, RoleSkillDraft, add_role_binding, create_role_profile,
-    create_role_skill, remove_role_binding, role_history, session_role_profile, show_role_profile,
-    show_role_skill, update_role_profile, update_role_skill,
+    create_role_skill, link_role_skill, remove_role_binding, remove_role_skill, role_history,
+    session_role_profile, show_role_profile, show_role_skill, update_role_profile,
+    update_role_skill,
 };
 use centaur_console_db::areas::teams::{TeamWrite, create_team, show_team};
 use centaur_console_db::model::{ConsoleModel, Principal, Role, Skill, Team};
@@ -219,36 +219,66 @@ async fn writes_are_validated_and_recorded_in_the_history() {
     };
 
     let before = show_role_profile(&fx.pool, role, None).await.unwrap();
-    let error = update(json!({ "skills": [{ "id": "skl_invalid" }] }))
+    let error = link_role_skill(&fx.pool, role, "skl_invalid", creator)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PrincipalError::Validation(_)));
+    // Private catalog skills cannot be linked to a role; only shared catalog
+    // skills (or role-owned skills) are allowed.
+    let error = link_role_skill(&fx.pool, role, &own_private, creator)
         .await
         .unwrap_err();
     assert!(matches!(error, PrincipalError::Validation(_)));
 
+    assert!(
+        link_role_skill(&fx.pool, role, &shared, creator)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !link_role_skill(&fx.pool, role, &shared, creator)
+            .await
+            .unwrap()
+    );
+
     let saved = update(json!({
         "model": "model-a",
         "reasoning_effort": "high",
-        "skills": [{ "id": shared }, { "id": own_private }],
     }))
     .await
     .unwrap();
     assert_eq!(saved.harness.as_deref(), Some("codex"));
     assert_eq!(saved.model.as_deref(), Some("model-a"));
     assert_eq!(saved.repos, ["acme/checkout"]);
-    assert_eq!(saved.skills.len(), 2);
+    assert_eq!(saved.skills.len(), 1);
     assert!(saved.updated_at > before.updated_at);
 
     let unchanged = update(json!({ "model": "model-a" })).await.unwrap();
     assert_eq!(unchanged.updated_at, saved.updated_at);
 
+    remove_role_skill(&fx.pool, role, &shared, creator)
+        .await
+        .unwrap();
+    // Unlinking a shared catalog skill leaves it intact in the catalog.
+    assert!(
+        catalog_skill(&fx.pool, Some(other), &shared)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     let history = role_history(&fx.pool, role, 50).await.unwrap();
     let actions: Vec<&str> = history.iter().map(|entry| entry.action.as_str()).collect();
-    assert_eq!(actions, ["updated", "created"]);
     assert_eq!(
-        history[0].detail["changed"],
-        json!(["model", "reasoning_effort", "skills"])
+        actions,
+        ["skill_unlinked", "updated", "skill_linked", "created"]
     );
     assert_eq!(
-        history[0].actor_email.as_deref(),
+        history[1].detail["changed"],
+        json!(["model", "reasoning_effort"])
+    );
+    assert_eq!(
+        history[1].actor_email.as_deref(),
         Some(fx.email("creator").as_str())
     );
 }
@@ -266,7 +296,7 @@ async fn a_session_takes_settings_from_one_role_and_skills_from_all() {
         .await;
     let foreign_id = format!("channel-{}", fx.unique);
     let applied = fx
-        .skill("applied", admin, "private", "Always do this.")
+        .skill("applied", admin, "shared", "Always do this.")
         .await;
     let listed = fx.skill("listed", admin, "shared", "Read on demand.").await;
     let baseline = fx
@@ -292,13 +322,24 @@ async fn a_session_takes_settings_from_one_role_and_skills_from_all() {
                 "name": "Newer",
                 "harness": "claudecode",
                 "model": "newer-model",
-                "skills": [{ "id": applied }, { "id": listed }],
             }),
         )
         .await;
+    link_role_skill(&fx.pool, newer, &applied, admin)
+        .await
+        .unwrap();
+    link_role_skill(&fx.pool, newer, &listed, admin)
+        .await
+        .unwrap();
     let default_role = fx
-        .role(admin, json!({ "name": "Baseline", "model": "baseline-model", "skills": [{ "id": baseline }] }))
+        .role(
+            admin,
+            json!({ "name": "Baseline", "model": "baseline-model" }),
+        )
         .await;
+    link_role_skill(&fx.pool, default_role, &baseline, admin)
+        .await
+        .unwrap();
     for role in [older, newer] {
         add_role_binding(
             &fx.pool,
@@ -411,9 +452,7 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
             .await
             .is_err()
     );
-    let link: RoleProfileWrite =
-        serde_json::from_value(json!({ "skills": [{ "id": skill.id }] })).unwrap();
-    let error = update_role_profile(&fx.pool, other_role, &link, outsider)
+    let error = link_role_skill(&fx.pool, other_role, &skill.id, outsider)
         .await
         .unwrap_err();
     assert!(matches!(error, PrincipalError::Validation(_)));
@@ -438,12 +477,30 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
         .unwrap()
         .expect("the role gives the channel the skill");
     assert_eq!(read.content, "Revert the deploy.");
+    let sandbox_listed = list_sandbox_skills(&fx.pool, None, Some(channel_principal), None)
+        .await
+        .unwrap();
+    assert!(sandbox_listed.iter().any(|listed| listed.name == name));
+    let sandbox_searched =
+        list_sandbox_skills(&fx.pool, None, Some(channel_principal), Some(&name))
+            .await
+            .unwrap();
+    assert!(sandbox_searched.iter().any(|listed| listed.name == name));
+    let prompted = prompt_skills(&fx.pool, channel_principal).await.unwrap();
+    assert!(prompted.iter().any(|listed| listed.name == name));
     assert!(
         role_linked_skill(&fx.pool, outsider_principal, &name)
             .await
             .unwrap()
             .is_none()
     );
+    let outsider_listed =
+        list_sandbox_skills(&fx.pool, Some(outsider), Some(outsider_principal), None)
+            .await
+            .unwrap();
+    assert!(outsider_listed.iter().all(|listed| listed.name != name));
+    let outsider_prompted = prompt_skills(&fx.pool, outsider_principal).await.unwrap();
+    assert!(outsider_prompted.iter().all(|listed| listed.name != name));
 
     let before_edit = show_role_profile(&fx.pool, role, None).await.unwrap();
     // Editing goes through the role; a stale lock version is refused.
@@ -480,9 +537,7 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
     )
     .await
     .unwrap();
-    let unlink: RoleProfileWrite =
-        serde_json::from_value(json!({ "skills": [{ "id": kept.id }] })).unwrap();
-    update_role_profile(&fx.pool, role, &unlink, creator)
+    remove_role_skill(&fx.pool, role, &skill.id, creator)
         .await
         .unwrap();
     assert!(
@@ -548,7 +603,7 @@ async fn role_holders(pool: &PgPool, role: i64, principals: &[i64]) -> Vec<i64> 
 }
 
 #[tokio::test]
-async fn a_channel_binding_covers_every_principal_for_the_channel() {
+async fn a_channel_binding_targets_the_canonical_channel_principal() {
     let Some(fx) = Fixture::new().await else {
         return;
     };
@@ -568,69 +623,13 @@ async fn a_channel_binding_covers_every_principal_for_the_channel() {
         )
         .await;
 
-    // Two principals name one channel (with and without the workspace).
-    let channel = format!("C{}", fx.unique[..10].to_uppercase());
-    let scoped = fx
-        .slack_principal("scoped", "slack_channel", "", Some(&channel), creator)
-        .await;
-    let plain = fx
-        .slack_principal("plain", "slack_channel", "", Some(&channel), creator)
-        .await;
-    add_role_binding(
-        &fx.pool,
-        role,
-        &binding(json!({ "slack_channel_id": channel.to_lowercase() })),
-        creator,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        role_holders(&fx.pool, role, &[scoped, plain]).await,
-        [scoped, plain]
-    );
-    let profile = show_role_profile(&fx.pool, role, None).await.unwrap();
-    let listed = profile
-        .bindings
-        .iter()
-        .filter(|entry| entry.slack_channel_id.as_deref() == Some(channel.as_str()))
-        .count();
-    assert_eq!(listed, 1, "the channel is listed once");
-    let team_detail = show_team(&fx.pool, team_id, None).await.unwrap();
-    assert_eq!(
-        team_detail.roles[0].binding_count, 1,
-        "team role binding_count deduplicates principals for one channel"
-    );
-
-    // A principal the ingress creates later for the channel takes the role.
-    let write: PrincipalWrite = serde_json::from_value(json!({
-        "foreign_id": format!("late-{}", fx.unique),
-        "kind": "slack_channel",
-        "slack_channel_id": channel,
-    }))
-    .unwrap();
-    let (late, _) = upsert_principal(&fx.pool, &format!("late-{}", fx.unique), &write, creator)
-        .await
-        .unwrap();
-    let late = late.row.id;
-    assert_eq!(role_holders(&fx.pool, role, &[late]).await, [late]);
-
-    // Unbinding through any of them unbinds all of them.
-    remove_role_binding(&fx.pool, role, &Principal::oid(plain), creator)
-        .await
-        .unwrap();
-    assert!(
-        role_holders(&fx.pool, role, &[scoped, plain, late])
-            .await
-            .is_empty()
-    );
-
-    // A channel the agent has not been used in gets the principal the Slack
-    // ingress will look up.
+    // A channel the agent has not been used in gets the canonical ingress
+    // principal (`slack-channel-<channel>`).
     let fresh = format!("C{}", fx.unique[6..16].to_uppercase());
     add_role_binding(
         &fx.pool,
         role,
-        &binding(json!({ "slack_channel_id": fresh })),
+        &binding(json!({ "slack_channel_id": fresh.to_lowercase() })),
         creator,
     )
     .await
@@ -645,6 +644,17 @@ async fn a_channel_binding_covers_every_principal_for_the_channel() {
     .await
     .unwrap();
     assert_eq!(role_holders(&fx.pool, role, &[created]).await, [created]);
+
+    let profile = show_role_profile(&fx.pool, role, None).await.unwrap();
+    assert_eq!(profile.bindings.len(), 1);
+    assert_eq!(profile.bindings[0].principal_id, Principal::oid(created));
+    let team_detail = show_team(&fx.pool, team_id, None).await.unwrap();
+    assert_eq!(team_detail.roles[0].binding_count, 1);
+
+    remove_role_binding(&fx.pool, role, &Principal::oid(created), creator)
+        .await
+        .unwrap();
+    assert!(role_holders(&fx.pool, role, &[created]).await.is_empty());
 
     let error = add_role_binding(
         &fx.pool,

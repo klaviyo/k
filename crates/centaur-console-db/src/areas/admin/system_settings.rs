@@ -1,6 +1,6 @@
-//! Console's singleton system settings and the roles assigned by default to new
-//! principals (and, when a role becomes a default, to the existing ones). The default-role replacement runs in the same transaction as the
-//! settings write.
+//! Console's singleton system settings and the default roles inherited
+//! dynamically by every principal. The default-role replacement runs in the
+//! same transaction as the settings write.
 
 use sqlx::PgPool;
 use sqlx::postgres::PgConnection;
@@ -179,7 +179,7 @@ pub async fn existing_role_ids(pool: &PgPool, role_ids: &[i64]) -> Result<Vec<i6
     )
 }
 
-/// Make exactly `role_ids` the roles new principals receive.
+/// Make exactly `role_ids` the default roles every principal inherits.
 pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResult<()> {
     let mut transaction = pool.begin().await?;
     replace_roles_in(&mut transaction, role_ids).await?;
@@ -188,7 +188,9 @@ pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResu
 }
 
 /// Both statements set a set of rows rather than one id, which the shared
-/// update helper does not address.
+/// update helper does not address. Default roles resolve dynamically across
+/// grants, permissions, and role profiles without materializing rows in
+/// `principal_roles`; the `roles` trigger invalidates affected sync caches.
 async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> WriteResult<()> {
     sqlx::query(
         "UPDATE roles SET assign_by_default = false, updated_at = now() \
@@ -197,12 +199,12 @@ async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Wr
     .bind(role_ids)
     .execute(&mut *connection)
     .await?;
-    let newly_default: Vec<i64> = sqlx::query_scalar(
+    sqlx::query(
         "UPDATE roles SET assign_by_default = true, updated_at = now() \
-         WHERE id = ANY($1) AND NOT assign_by_default RETURNING id",
+         WHERE id = ANY($1) AND NOT assign_by_default",
     )
     .bind(role_ids)
-    .fetch_all(&mut *connection)
+    .execute(&mut *connection)
     .await
     .map_err(|error| {
         if error
@@ -220,19 +222,5 @@ async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Wr
             error.into()
         }
     })?;
-    // A default role is the baseline every principal has, so a role that
-    // becomes one also reaches the principals that already exist. A role that
-    // stops being one keeps its assignments: nothing records which of them
-    // were explicit.
-    for role_id in newly_default {
-        sqlx::query(
-            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-             SELECT id, $1, now(), now() FROM principals \
-             ON CONFLICT (principal_id, role_id) DO NOTHING",
-        )
-        .bind(role_id)
-        .execute(&mut *connection)
-        .await?;
-    }
     Ok(())
 }

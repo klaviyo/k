@@ -2341,14 +2341,15 @@ async fn sandbox_skills_index(
         Err(error) => return Ok(error.into_response()),
     };
     let user = sandbox_linked_user(&pool, &context).await?;
+    let principal = sandbox_principal(&pool, &context).await?;
     let scope = query
         .scope
         .as_deref()
         .filter(|scope| *scope == "private" || *scope == "shared");
-    let skills = db::list_skills(
+    let skills = db::list_sandbox_skills(
         &pool,
         user.as_ref().map(|user| user.id),
-        db::SkillsTab::Catalog,
+        principal.as_ref().map(|principal| principal.id),
         None,
     )
     .await
@@ -2377,10 +2378,11 @@ async fn sandbox_skills_search(
         return Ok(ConsoleError::bad_request("q must not be empty").into_response());
     }
     let user = sandbox_linked_user(&pool, &context).await?;
-    let skills = db::list_skills(
+    let principal = sandbox_principal(&pool, &context).await?;
+    let skills = db::list_sandbox_skills(
         &pool,
         user.as_ref().map(|user| user.id),
-        db::SkillsTab::Catalog,
+        principal.as_ref().map(|principal| principal.id),
         Some(search),
     )
     .await

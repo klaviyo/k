@@ -173,15 +173,10 @@ fn repos_from(value: &Value) -> Vec<String> {
 
 // --- writes ----------------------------------------------------------------
 
-/// One linked skill in a role write.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct RoleSkillWrite {
-    /// The skill's `skl_...` id.
-    pub id: String,
-}
-
 /// Body of a role profile create or update. An absent field is left alone; a
-/// present `null` (or blank string) clears a setting.
+/// present `null` (or blank string) clears a setting. Skills are managed
+/// through dedicated per-skill endpoints (`create_role_skill`,
+/// `link_role_skill`, `remove_role_skill`).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RoleProfileWrite {
     #[serde(default)]
@@ -198,8 +193,6 @@ pub struct RoleProfileWrite {
     pub reasoning_effort: Option<Option<String>>,
     #[serde(default)]
     pub repos: Option<Vec<String>>,
-    #[serde(default)]
-    pub skills: Option<Vec<RoleSkillWrite>>,
 }
 
 fn clean(value: &Option<String>) -> Option<String> {
@@ -394,81 +387,148 @@ async fn linked_skills(conn: &mut PgConnection, role_id: i64) -> Result<Vec<Link
     .await?)
 }
 
-/// Replaces a role's linked skills. A skill owned by another role cannot be
-/// linked. A skill this role owns is archived when removed from the list.
-async fn replace_skills(
-    conn: &mut PgConnection,
+/// Links one active shared catalog skill to a role. Private catalog skills
+/// and skills owned by another role cannot be linked. Returns whether a new
+/// link was added.
+pub async fn link_role_skill(
+    pool: &PgPool,
     role_id: i64,
-    skills: &[RoleSkillWrite],
+    skill_oid: &str,
     actor: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let mut errors = FieldErrors::new();
-    if skills.len() > ROLE_SKILLS_MAX {
+    let Some(skill_id) = model::Skill::decode_oid(skill_oid.trim()) else {
+        errors.add("skill_id", format!("{skill_oid:?} is not a skill id"));
+        return Err(errors.into());
+    };
+    let mut tx = pool.begin().await?;
+    lock_role(&mut tx, role_id).await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM skills \
+         WHERE id = $1 AND role_id IS NULL AND visibility = 'shared' AND archived_at IS NULL",
+    )
+    .bind(skill_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(name) = name else {
         errors.add(
-            "skills",
-            format!("has too many entries (maximum is {ROLE_SKILLS_MAX})"),
+            "skill_id",
+            "only active shared catalog skills can be linked to a role",
         );
         return Err(errors.into());
-    }
-    let existing: Vec<i64> =
-        sqlx::query_scalar("SELECT skill_id FROM role_skills WHERE role_id = $1")
-            .bind(role_id)
-            .fetch_all(&mut *conn)
-            .await?;
-    let mut wanted: Vec<i64> = Vec::new();
-    for skill in skills {
-        let Some(id) = model::Skill::decode_oid(skill.id.trim()) else {
-            errors.add("skills", format!("{:?} is not a skill id", skill.id));
-            continue;
-        };
-        if wanted.contains(&id) {
-            continue;
-        }
-        let foreign_owned: Option<bool> = sqlx::query_scalar(
-            "SELECT (role_id IS NOT NULL AND role_id <> $2) \
-             FROM skills WHERE id = $1 AND archived_at IS NULL",
-        )
-        .bind(id)
-        .bind(role_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let already_linked = existing.contains(&id);
-        match foreign_owned {
-            None if already_linked => wanted.push(id),
-            None | Some(true) => errors.add("skills", format!("{:?} was not found", skill.id)),
-            Some(false) => wanted.push(id),
-        }
-    }
-    if !errors.is_empty() {
-        return Err(errors.into());
-    }
-    sqlx::query(
-        "UPDATE skills SET archived_at = now(), updated_at = now(), \
-             lock_version = lock_version + 1 \
-         WHERE role_id = $1 AND archived_at IS NULL AND NOT (id = ANY($2))",
+    };
+    let already_linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM role_skills WHERE role_id = $1 AND skill_id = $2)",
     )
     .bind(role_id)
-    .bind(&wanted)
-    .execute(&mut *conn)
+    .bind(skill_id)
+    .fetch_one(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM role_skills WHERE role_id = $1 AND NOT (skill_id = ANY($2))")
+    if already_linked {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM role_skills WHERE role_id = $1")
         .bind(role_id)
-        .bind(&wanted)
-        .execute(&mut *conn)
+        .fetch_one(&mut *tx)
         .await?;
-    for skill_id in wanted {
-        sqlx::query(
-            "INSERT INTO role_skills (role_id, skill_id, created_by_id, created_at) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (role_id, skill_id) DO NOTHING",
+    if usize::try_from(linked).unwrap_or(usize::MAX) >= ROLE_SKILLS_MAX {
+        errors.add_base(format!(
+            "This role already has the most skills it can hold ({ROLE_SKILLS_MAX})."
+        ));
+        return Err(errors.into());
+    }
+    let now = timestamp::now();
+    let inserted = sqlx::query(
+        "INSERT INTO role_skills (role_id, skill_id, created_by_id, created_at) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (role_id, skill_id) DO NOTHING",
+    )
+    .bind(role_id)
+    .bind(skill_id)
+    .bind(actor)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if inserted {
+        sqlx::query("UPDATE roles SET updated_at = $2 WHERE id = $1")
+            .bind(role_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        record_revision(
+            &mut tx,
+            role_id,
+            Some(actor),
+            "skill_linked",
+            json!({ "skill_id": model::Skill::oid(skill_id), "name": name }),
         )
-        .bind(role_id)
-        .bind(skill_id)
-        .bind(actor)
-        .bind(timestamp::now())
-        .execute(&mut *conn)
         .await?;
     }
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+/// Removes one skill from a role. If the role owns the skill, archives it;
+/// otherwise unlinks the shared catalog skill without modifying it.
+pub async fn remove_role_skill(
+    pool: &PgPool,
+    role_id: i64,
+    skill_oid: &str,
+    actor: i64,
+) -> Result<()> {
+    let skill_id =
+        model::Skill::decode_oid(skill_oid.trim()).ok_or_else(model::Skill::not_found)?;
+    let mut tx = pool.begin().await?;
+    lock_role(&mut tx, role_id).await?;
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT s.name, COALESCE(s.role_id = $1, false) \
+         FROM role_skills rs JOIN skills s ON s.id = rs.skill_id \
+         WHERE rs.role_id = $1 AND rs.skill_id = $2",
+    )
+    .bind(role_id)
+    .bind(skill_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((name, owned)) = row else {
+        return Err(model::Skill::not_found().into());
+    };
+    sqlx::query("DELETE FROM role_skills WHERE role_id = $1 AND skill_id = $2")
+        .bind(role_id)
+        .bind(skill_id)
+        .execute(&mut *tx)
+        .await?;
+    if owned {
+        sqlx::query(
+            "UPDATE skills SET archived_at = now(), updated_at = now(), \
+                 lock_version = lock_version + 1 \
+             WHERE id = $1 AND role_id = $2 AND archived_at IS NULL",
+        )
+        .bind(skill_id)
+        .bind(role_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE roles SET updated_at = $2 WHERE id = $1")
+        .bind(role_id)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?;
+    let action = if owned {
+        "skill_deleted"
+    } else {
+        "skill_unlinked"
+    };
+    record_revision(
+        &mut tx,
+        role_id,
+        Some(actor),
+        action,
+        json!({ "skill_id": model::Skill::oid(skill_id), "name": name }),
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -796,9 +856,6 @@ pub async fn create_role_profile(
     .fetch_one(&mut *tx)
     .await?;
     save_settings(&mut tx, role_id, &settings, creator).await?;
-    if let Some(skills) = &write.skills {
-        replace_skills(&mut tx, role_id, skills, creator).await?;
-    }
     let after = snapshot(&mut tx, role_id, Some(&name), team_id).await?;
     record_revision(
         &mut tx,
@@ -846,9 +903,6 @@ pub async fn update_role_profile(
     let settings = merged_settings(&current, write)?;
     if settings != current {
         save_settings(&mut tx, role_id, &settings, actor).await?;
-    }
-    if let Some(skills) = &write.skills {
-        replace_skills(&mut tx, role_id, skills, actor).await?;
     }
     let after = snapshot(&mut tx, role_id, name.as_deref(), team_id).await?;
     let changed = changed_keys(&before, &after);
@@ -906,28 +960,28 @@ fn parse_binding(write: &RoleBindingWrite) -> Result<BindingTarget> {
     Ok(BindingTarget::SlackChannel(channel))
 }
 
-/// Every principal that names Slack channel `channel`.
-async fn channel_principals<'e>(
+/// The canonical principal for Slack channel `channel`, if one exists.
+async fn slack_channel_principal<'e>(
     executor: impl PgExecutor<'e>,
     channel: &str,
     for_update: bool,
-) -> Result<Vec<i64>> {
+) -> Result<Option<i64>> {
     let suffix = if for_update { " FOR NO KEY UPDATE" } else { "" };
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM principals WHERE kind = 'slack_channel' AND slack_channel_id = $1 \
-         ORDER BY id{suffix}"
+         ORDER BY id LIMIT 1{suffix}"
     )))
     .bind(channel)
-    .fetch_all(executor)
+    .fetch_optional(executor)
     .await?)
 }
 
 static SLACK_CHANNEL_ID: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"^[CG][A-Z0-9]{8,}$").expect("valid regex"));
 
-/// Binds a runtime surface to a role. A Slack channel binds every principal
-/// that names it, creating the ingress principal when none exists yet. Returns
-/// whether any new assignment was added.
+/// Binds a runtime surface to a role. For a Slack channel, binds its single
+/// canonical principal (`slack-channel-<channel_id>`), creating it if none
+/// exists yet. Returns whether a new assignment was added.
 pub async fn add_role_binding(
     pool: &PgPool,
     role_id: i64,
@@ -936,7 +990,9 @@ pub async fn add_role_binding(
 ) -> Result<bool> {
     let target = parse_binding(write)?;
     if let BindingTarget::SlackChannel(ref channel) = target
-        && channel_principals(pool, channel, false).await?.is_empty()
+        && slack_channel_principal(pool, channel, false)
+            .await?
+            .is_none()
     {
         // Check that the role exists before creating a channel principal.
         let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE id = $1)")
@@ -946,9 +1002,8 @@ pub async fn add_role_binding(
         if !exists {
             return Err(model::Role::not_found().into());
         }
-        // The agent has not been used in the channel yet. Create its principal
-        // the way the runtime names it for a Slack thread key without a
-        // workspace (`centaur_iron_control::principal`), so the first message
+        // The agent has not been used in the channel yet. Create its canonical
+        // principal (`centaur_iron_control::principal`), so the first message
         // finds the role.
         let foreign_id = format!("slack-channel-{}", channel.to_lowercase());
         let write: PrincipalWrite = serde_json::from_value(json!({
@@ -962,54 +1017,41 @@ pub async fn add_role_binding(
     }
     let mut tx = pool.begin().await?;
     lock_role(&mut tx, role_id).await?;
-    let principal_ids = match target {
-        BindingTarget::Principal(id) => {
-            let found: i64 = sqlx::query_scalar(
-                "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR NO KEY UPDATE",
-            )
-            .bind(id)
-            .bind(SURFACE_KINDS)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(model::Principal::not_found)?;
-            vec![found]
-        }
+    let principal_id = match target {
+        BindingTarget::Principal(id) => sqlx::query_scalar(
+            "SELECT id FROM principals WHERE id = $1 AND kind = ANY($2) FOR NO KEY UPDATE",
+        )
+        .bind(id)
+        .bind(SURFACE_KINDS)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(model::Principal::not_found)?,
         BindingTarget::SlackChannel(ref channel) => {
-            let found = channel_principals(&mut *tx, channel, true).await?;
-            if found.is_empty() {
-                return Err(model::Principal::not_found().into());
-            }
-            found
+            slack_channel_principal(&mut *tx, channel, true)
+                .await?
+                .ok_or_else(model::Principal::not_found)?
         }
     };
-    let mut added = Vec::new();
-    for principal_id in &principal_ids {
-        let inserted = sqlx::query(
-            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-             VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
-        )
-        .bind(principal_id)
-        .bind(role_id)
-        .bind(timestamp::now())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if inserted {
-            added.push(*principal_id);
-        }
-    }
-    // One history entry per binding, however many principals name a channel.
-    if let Some(first) = added.first() {
-        let detail = binding_detail(&mut tx, *first).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $3) ON CONFLICT (principal_id, role_id) DO NOTHING",
+    )
+    .bind(principal_id)
+    .bind(role_id)
+    .bind(timestamp::now())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if inserted {
+        let detail = binding_detail(&mut tx, principal_id).await?;
         record_revision(&mut tx, role_id, Some(actor), "binding_added", detail).await?;
     }
     tx.commit().await?;
-    Ok(!added.is_empty())
+    Ok(inserted)
 }
 
-/// Removes the role from a surface principal (and every sibling principal
-/// naming the same Slack channel).
+/// Removes the role from a surface principal.
 pub async fn remove_role_binding(
     pool: &PgPool,
     role_id: i64,
@@ -1020,24 +1062,18 @@ pub async fn remove_role_binding(
         .ok_or_else(model::Principal::not_found)?;
     let mut tx = pool.begin().await?;
     lock_role(&mut tx, role_id).await?;
-    // Unbinding a channel unbinds every principal that names it.
-    let mut removed: Vec<i64> = sqlx::query_scalar(
+    let removed = sqlx::query(
         "DELETE FROM principal_roles pr USING principals p \
-         WHERE pr.principal_id = p.id AND pr.role_id = $2 AND p.kind = ANY($3) \
-           AND p.id IN ( \
-             SELECT $1 UNION SELECT sibling.id FROM principals me \
-             JOIN principals sibling ON sibling.kind = 'slack_channel' \
-               AND sibling.slack_channel_id = me.slack_channel_id \
-             WHERE me.id = $1 AND me.kind = 'slack_channel' \
-               AND NULLIF(trim(me.slack_channel_id), '') IS NOT NULL) \
-         RETURNING pr.principal_id",
+         WHERE pr.principal_id = p.id AND pr.principal_id = $1 \
+           AND pr.role_id = $2 AND p.kind = ANY($3)",
     )
     .bind(principal_id)
     .bind(role_id)
     .bind(SURFACE_KINDS)
-    .fetch_all(&mut *tx)
-    .await?;
-    if !removed.contains(&principal_id) {
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if removed == 0 {
         return Err(model::PrincipalRole::not_found().into());
     }
     let detail = binding_detail(&mut tx, principal_id).await?;
@@ -1080,23 +1116,6 @@ struct BindingRow {
     kind: String,
     slack_channel_id: Option<String>,
     slack_channel_name: Option<String>,
-}
-
-/// One row per Slack channel: a channel named by several principals is listed
-/// once, by the first of them.
-fn dedup_channels(bindings: Vec<BindingRow>) -> Vec<BindingRow> {
-    let mut seen = std::collections::HashSet::new();
-    bindings
-        .into_iter()
-        .filter(
-            |binding| match (binding.kind.as_str(), &binding.slack_channel_id) {
-                ("slack_channel", Some(channel)) if !channel.trim().is_empty() => {
-                    seen.insert(channel.clone())
-                }
-                _ => true,
-            },
-        )
-        .collect()
 }
 
 pub async fn show_role_profile(
@@ -1156,7 +1175,7 @@ pub async fn show_role_profile(
                 owned: skill.owned,
             })
             .collect(),
-        bindings: dedup_channels(bindings)
+        bindings: bindings
             .into_iter()
             .map(|binding| RoleBindingPayload {
                 principal_id: model::Principal::oid(binding.id),

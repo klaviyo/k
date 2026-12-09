@@ -2418,7 +2418,11 @@ impl SessionRuntime {
                 input_line_with_pins(line, role_model, role_reasoning, false)
             }
         };
-        let role_prompt = role_profile.as_ref().and_then(RoleRunProfile::instructions);
+        // Linked role skills already join `[Console skills]` via `prompt_skills`,
+        // so `role_prompt` only adds the role's repository context (if any).
+        let role_prompt = role_profile
+            .as_ref()
+            .and_then(RoleRunProfile::repos_instructions);
         let line = input_line_with_session_context(
             thread_key,
             &SessionTraceContext::for_execution(None, None, Some(&request_id)),
@@ -7747,13 +7751,17 @@ fn is_transient_steering_startup_error(error: &SessionRuntimeError) -> bool {
 
 fn harness_thread_id_from_output_line(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
-    let event_type = value.get("type").and_then(Value::as_str);
-    if event_type != Some("thread.started") {
+    let thread_id = if value.get("type").and_then(Value::as_str) == Some("thread.started") {
+        value.get("thread_id").or_else(|| value.get("threadId"))
+    } else if value.get("method").and_then(Value::as_str) == Some("thread/started") {
+        value
+            .get("params")
+            .and_then(|params| params.get("thread"))
+            .and_then(|thread| thread.get("id"))
+    } else {
         return None;
-    }
-    value
-        .get("thread_id")
-        .or_else(|| value.get("threadId"))
+    };
+    thread_id
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|thread_id| !thread_id.is_empty())
@@ -10640,14 +10648,41 @@ mod tests {
         let instructions = role_profile_fixture().instructions().unwrap();
         assert!(instructions.starts_with("[Role: Payments on-call]"));
         assert!(instructions.contains("acme/payments"));
+        assert!(instructions.contains("[Console skills]"));
+        assert!(instructions.contains("tools.centaur_skills.read"));
         assert!(instructions.contains("- runbook: How to triage a payment alert."));
         assert!(instructions.contains("- refunds: How refunds are issued."));
+
+        let repos_only = role_profile_fixture().repos_instructions().unwrap();
+        assert!(repos_only.contains("acme/payments"));
+        assert!(!repos_only.contains("runbook"));
 
         let settings_only = RoleRunProfile {
             model: Some("role-model".to_owned()),
             ..RoleRunProfile::default()
         };
         assert_eq!(settings_only.instructions(), None);
+        assert_eq!(settings_only.repos_instructions(), None);
+    }
+
+    #[test]
+    fn harness_thread_id_recognizes_json_rpc_and_legacy_thread_started() {
+        assert_eq!(
+            harness_thread_id_from_output_line(
+                r#"{"method":"thread/started","params":{"thread":{"id":"thr_rpc_1"}}}"#
+            ),
+            Some("thr_rpc_1".to_owned())
+        );
+        assert_eq!(
+            harness_thread_id_from_output_line(
+                r#"{"type":"thread.started","thread_id":"thr_legacy_1"}"#
+            ),
+            Some("thr_legacy_1".to_owned())
+        );
+        assert_eq!(
+            harness_thread_id_from_output_line(r#"{"method":"turn/started","params":{}}"#),
+            None
+        );
     }
 
     #[test]

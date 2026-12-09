@@ -346,7 +346,10 @@ pub async fn list_grants<'e>(
 }
 
 fn effective_condition() -> &'static str {
-    "g.principal_id = $1 OR g.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1)"
+    "g.principal_id = $1 OR g.role_id IN (\
+        SELECT role_id FROM principal_roles WHERE principal_id = $1 \
+        UNION SELECT id FROM roles WHERE assign_by_default\
+    )"
 }
 
 /// One count per kind, in [`SecretKind::ALL`] order.

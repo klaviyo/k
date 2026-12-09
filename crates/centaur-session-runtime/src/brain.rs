@@ -381,35 +381,44 @@ pub struct RoleRunSkill {
 }
 
 impl RoleRunProfile {
-    /// The instructions a role adds to a session: its repos and the names and
-    /// descriptions of its linked skills. `None` when the role adds none.
-    pub fn instructions(&self) -> Option<String> {
-        let mut sections: Vec<String> = Vec::new();
-        if !self.repos.is_empty() {
-            sections.push(format!(
-                "Repositories this role works in: {}.",
-                self.repos.join(", ")
-            ));
-        }
-        let skills: Vec<String> = self
-            .skills
-            .iter()
-            .map(|skill| format!("- {}: {}", skill.name, skill.description.trim()))
-            .collect();
-        if !skills.is_empty() {
-            sections.push(format!(
-                "Console skills for this role, to read when a task calls for one:\n{}",
-                skills.join("\n")
-            ));
-        }
-        if sections.is_empty() {
+    /// The role's repository context note, when any repos are configured.
+    /// Used on `nanocode`, where linked skills already join `[Console skills]`
+    /// via `SystemPromptSource::prompt_skills`.
+    pub fn repos_instructions(&self) -> Option<String> {
+        if self.repos.is_empty() {
             return None;
         }
         let heading = match self.role_name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => format!("[Role: {name}]"),
             _ => "[Role]".to_owned(),
         };
-        Some(format!("{heading}\n\n{}", sections.join("\n\n")))
+        Some(format!(
+            "{heading}\n\nRepositories this role works in: {}.",
+            self.repos.join(", ")
+        ))
+    }
+
+    /// The instructions a role adds to a sandbox session's first turn: its
+    /// repos (when configured) and its linked skills formatted in the same
+    /// `[Console skills]` section used by `nanocode`. `None` when the role
+    /// adds neither.
+    pub fn instructions(&self) -> Option<String> {
+        let mut sections: Vec<String> = Vec::new();
+        if let Some(repos) = self.repos_instructions() {
+            sections.push(repos);
+        }
+        if !self.skills.is_empty() {
+            let mut skills = String::from(
+                "[Console skills]\n|When a task matches one of these skills, read it with \
+                 `tools.centaur_skills.read({ identifier: \"<name>\" })` and follow it before acting.",
+            );
+            for skill in &self.skills {
+                let description = skill.description.split_whitespace().collect::<Vec<_>>();
+                skills.push_str(&format!("\n- {}: {}", skill.name, description.join(" ")));
+            }
+            sections.push(skills);
+        }
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
     }
 }
 

@@ -29,8 +29,10 @@ import {
   addRoleGrant,
   addRoleBinding,
   deleteRoleProfile,
+  linkRoleSkill,
   removeRoleGrant,
   removeRoleBinding,
+  removeRoleSkill,
   roleChannelLoader,
   updateRoleProfile,
   useAttachableSecrets,
@@ -281,11 +283,6 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
   const skillPath = (skill: RoleProfile["skills"][number]) =>
     skill.owned ? `/console/my-roles/${role.id}/skills/${skill.id}` : `/console/skills/${skill.id}`;
 
-  function save(skills: { id: string }[]) {
-    return run(() => updateRoleProfile(qc, role.id, { skills }));
-  }
-  const current = role.skills.map((skill) => ({ id: skill.id }));
-
   return (
     <Card className="space-y-4 p-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -314,7 +311,7 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
             <li key={skill.id} className="flex flex-wrap items-center gap-3 px-3 py-2">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-sm font-medium">
-                  {skill.owned || (session.nav.skills && (admin || skill.visibility === "shared")) ? (
+                  {skill.owned || session.nav.skills ? (
                     <Link to={skillPath(skill)} className="text-primary hover:underline">
                       {skill.name}
                     </Link>
@@ -322,7 +319,6 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
                     skill.name
                   )}
                   {!skill.owned && <Badge variant="outline">Imported</Badge>}
-                  {!skill.owned && skill.visibility === "private" && <Badge variant="outline">Private</Badge>}
                   {skill.archived && <Badge variant="secondary">Archived</Badge>}
                 </div>
                 <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
@@ -342,7 +338,7 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
                     description="This archives the skill and removes it from the role."
                     confirmLabel="Delete skill"
                     onConfirm={async () => {
-                      await save(current.filter((item) => item.id !== skill.id));
+                      await run(() => removeRoleSkill(qc, role.id, skill.id));
                     }}
                   />
                 </>
@@ -351,7 +347,7 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => save(current.filter((item) => item.id !== skill.id))}
+                  onClick={() => run(() => removeRoleSkill(qc, role.id, skill.id))}
                 >
                   Remove
                 </Button>
@@ -365,14 +361,14 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
           open={importing}
           onOpenChange={setImporting}
           linked={role.skills.map((skill) => skill.id)}
-          onImport={(skill) => save([...current, { id: skill.id }])}
+          onImport={(skill) => run(() => linkRoleSkill(qc, role.id, skill.id))}
         />
       )}
     </Card>
   );
 }
 
-/** Search the skills the caller can read and link one to the role. */
+/** Search shared catalog skills and link one to the role. */
 function ImportSkillSheet({
   open,
   onOpenChange,
@@ -386,20 +382,8 @@ function ImportSkillSheet({
 }) {
   const [query, setQuery] = useState("");
   const shared = useSkillList({ tab: "directory", q: query });
-  const mine = useSkillList({ tab: "mine", q: query });
-  const candidates = {
-    isLoading: shared.isLoading || mine.isLoading,
-    isError: shared.isError || mine.isError,
-    error: shared.error ?? mine.error,
-  };
-  // The caller's own skills first, private ones included; then everything shared.
-  const seen = new Set(linked);
-  const results: SkillSummary[] = [];
-  for (const skill of [...(mine.data ?? []), ...(shared.data ?? [])]) {
-    if (seen.has(skill.id)) continue;
-    seen.add(skill.id);
-    results.push(skill);
-  }
+  const linkedSet = new Set(linked);
+  const results = (shared.data ?? []).filter((skill) => !linkedSet.has(skill.id));
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -407,28 +391,25 @@ function ImportSkillSheet({
         <SheetHeader>
           <SheetTitle>Import skill</SheetTitle>
           <SheetDescription>
-            Link an existing shared or private skill to this role. Agents running on this role's bound surfaces can
-            read it.
+            Link a shared catalog skill to this role. It will be listed for agents running on this role's bound
+            surfaces.
           </SheetDescription>
         </SheetHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-4">
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search skills"
-            aria-label="Search skills"
+            placeholder="Search shared skills"
+            aria-label="Search shared skills"
             autoFocus
           />
-          {candidates.isError && <ErrorAlert>{errorMessage(candidates.error)}</ErrorAlert>}
-          {!candidates.isError && (
+          {shared.isError && <ErrorAlert>{errorMessage(shared.error)}</ErrorAlert>}
+          {!shared.isError && (
             <ul className="min-h-0 flex-1 divide-y overflow-y-auto rounded-md border">
               {results.map((skill) => (
                 <li key={skill.id} className="flex items-center gap-3 px-3 py-2">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-sm">
-                      {skill.name}
-                      {skill.visibility === "private" && <Badge variant="outline">Private</Badge>}
-                    </div>
+                    <div className="flex items-center gap-2 text-sm">{skill.name}</div>
                     <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
                   </div>
                   <Button type="button" variant="outline" size="sm" onClick={() => onImport(skill)}>
@@ -436,9 +417,9 @@ function ImportSkillSheet({
                   </Button>
                 </li>
               ))}
-              {!candidates.isLoading && results.length === 0 && (
+              {!shared.isLoading && results.length === 0 && (
                 <li className="px-3 py-2 text-sm text-muted-foreground">
-                  {query.trim() ? "No matching skills." : "No more skills to import."}
+                  {query.trim() ? "No matching shared skills." : "No more shared skills to import."}
                 </li>
               )}
             </ul>

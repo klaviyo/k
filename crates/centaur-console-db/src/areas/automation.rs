@@ -2055,6 +2055,33 @@ pub async fn list_skills(
         (SkillsTab::Directory, _) => shared_scope(),
         (SkillsTab::Catalog, viewer_id) => catalog_scope_for(viewer_id),
     };
+    query_skills(pool, &scope, query).await
+}
+
+/// The skills visible to a sandbox session: the caller's catalog scope unioned
+/// with every active skill linked to a role the session principal holds
+/// (directly or via `assign_by_default`).
+pub async fn list_sandbox_skills(
+    pool: &PgPool,
+    viewer_id: Option<i64>,
+    principal_id: Option<i64>,
+    query: Option<&str>,
+) -> Result<Vec<Skill>> {
+    let catalog = catalog_scope_for(viewer_id);
+    let scope = match principal_id {
+        Some(principal_id) => format!(
+            "({catalog} OR (skills.archived_at IS NULL AND skills.id IN (\
+                SELECT rs.skill_id FROM role_skills rs \
+                JOIN roles ON roles.id = rs.role_id WHERE {}\
+             )))",
+            role_of_principal(&principal_id.to_string())
+        ),
+        None => catalog,
+    };
+    query_skills(pool, &scope, query).await
+}
+
+async fn query_skills(pool: &PgPool, scope: &str, query: Option<&str>) -> Result<Vec<Skill>> {
     match query.map(str::trim).filter(|query| !query.is_empty()) {
         Some(query) => {
             let search = SKILL_SEARCH_QUERY.replace('?', "$1");
@@ -2085,20 +2112,26 @@ pub struct PromptSkill {
     pub description: String,
 }
 
-/// The listed skills a principal's agents may read, by name: the catalog of
-/// the principal's active linked Console user, or only the shared skills when
-/// it has none. This is the catalog the sandbox skill API serves the same
-/// principal, which refuses a principal that does not exist, so that lists
-/// nothing.
+/// The listed skills a principal's agents may read, by name: the catalog
+/// `listed_in_prompt` skills of the principal's active linked Console user
+/// (or only shared `listed_in_prompt` skills when it has none), unioned with
+/// every active skill linked to a role the principal holds (directly or via
+/// `assign_by_default`). Refuses a principal that does not exist, so that
+/// lists nothing.
 pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
     // Without an active linked user, `users.id` is NULL and the catalog scope
     // keeps only the shared skills.
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT skills.name, skills.description FROM principals \
+        "SELECT DISTINCT skills.name, skills.description FROM principals \
          LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
-         JOIN skills ON {} AND skills.listed_in_prompt \
+         JOIN skills ON (({catalog} AND skills.listed_in_prompt) \
+           OR (skills.archived_at IS NULL AND skills.id IN ( \
+               SELECT rs.skill_id FROM role_skills rs \
+               JOIN roles ON roles.id = rs.role_id WHERE {role_scope} \
+           ))) \
          WHERE principals.id = $1 ORDER BY skills.name ASC",
-        catalog_scope("users.id")
+        catalog = catalog_scope("users.id"),
+        role_scope = role_of_principal("principals.id"),
     )))
     .bind(principal_id)
     .fetch_all(pool)
@@ -3490,7 +3523,7 @@ async fn slack_channel_permission_payload(
                 principal_id, role_id, id \
          FROM slack_channel_permissions \
          WHERE principal_id = $1 \
-            OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
+            OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1 UNION SELECT id FROM roles WHERE assign_by_default) \
          ORDER BY (principal_id IS NOT NULL) DESC, coalesce(role_id, 0) ASC, id ASC",
     )
     .bind(principal_id)
@@ -3546,6 +3579,10 @@ async fn oauth_credential_payload(
              SELECT g.static_secret_id, g.priority FROM principal_roles pr \
              JOIN grants g ON g.role_id = pr.role_id \
              WHERE pr.principal_id = $1 AND g.static_secret_id IS NOT NULL \
+             UNION ALL \
+             SELECT g.static_secret_id, g.priority FROM roles r \
+             JOIN grants g ON g.role_id = r.id \
+             WHERE r.assign_by_default AND g.static_secret_id IS NOT NULL \
          ), granted AS ( \
              SELECT static_secret_id, MAX(priority) AS priority \
              FROM effective_grants GROUP BY static_secret_id \
@@ -3611,6 +3648,9 @@ async fn connected_tool_names(pool: &PgPool, principal_id: i64) -> Result<Vec<St
              UNION ALL \
              SELECT g.* FROM principal_roles pr JOIN grants g ON g.role_id = pr.role_id \
              WHERE pr.principal_id = $1 \
+             UNION ALL \
+             SELECT g.* FROM roles r JOIN grants g ON g.role_id = r.id \
+             WHERE r.assign_by_default \
          ) \
          SELECT labels FROM ( \
              SELECT ss.labels FROM effective_grants g \

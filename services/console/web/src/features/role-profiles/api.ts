@@ -91,7 +91,6 @@ export interface RoleProfileInput {
   model?: string | null;
   reasoning_effort?: string | null;
   repos?: string[];
-  skills?: { id: string }[];
 }
 
 export interface RoleBindingInput {
@@ -213,6 +212,16 @@ export async function createRoleSkill(qc: QueryClient, roleId: string, data: Rol
 
 export async function updateRoleSkill(qc: QueryClient, roleId: string, skillId: string, data: RoleSkillInput) {
   await api.patch<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills/${skillId}`, { data });
+  await refresh(qc, roleId);
+}
+
+export async function linkRoleSkill(qc: QueryClient, roleId: string, skillId: string) {
+  await api.post<DataEnvelope<RoleProfile>>(`${base}/${roleId}/skills/link`, { data: { skill_id: skillId } });
+  await refresh(qc, roleId);
+}
+
+export async function removeRoleSkill(qc: QueryClient, roleId: string, skillId: string) {
+  await api.delete(`${base}/${roleId}/skills/${skillId}`);
   await refresh(qc, roleId);
 }
 

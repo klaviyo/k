@@ -370,17 +370,24 @@ pub struct RoleRunProfile {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub repos: Vec<String>,
-    pub skills: Vec<RoleRunSkill>,
-}
-
-/// One skill a role gives a session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoleRunSkill {
-    pub name: String,
-    pub description: String,
+    pub skills: Vec<PromptSkill>,
 }
 
 impl RoleRunProfile {
+    pub fn model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    }
+
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    }
+
     /// The role's repository context note, when any repos are configured.
     /// Used on `nanocode`, where linked skills already join `[Console skills]`
     /// via `SystemPromptSource::prompt_skills`.
@@ -407,15 +414,7 @@ impl RoleRunProfile {
         if let Some(repos) = self.repos_instructions() {
             sections.push(repos);
         }
-        if !self.skills.is_empty() {
-            let mut skills = String::from(
-                "[Console skills]\n|When a task matches one of these skills, read it with \
-                 `tools.centaur_skills.read({ identifier: \"<name>\" })` and follow it before acting.",
-            );
-            for skill in &self.skills {
-                let description = skill.description.split_whitespace().collect::<Vec<_>>();
-                skills.push_str(&format!("\n- {}: {}", skill.name, description.join(" ")));
-            }
+        if let Some(skills) = crate::prompt_skills_section(&self.skills) {
             sections.push(skills);
         }
         (!sections.is_empty()).then(|| sections.join("\n\n"))

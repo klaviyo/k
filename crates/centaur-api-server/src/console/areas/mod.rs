@@ -7,7 +7,6 @@ pub(crate) mod automation;
 pub(crate) mod bots;
 pub(crate) mod oauth;
 pub(crate) mod principals;
-pub(crate) mod role_profiles;
 pub(crate) mod secrets;
 pub(crate) mod teams;
 
@@ -30,7 +29,6 @@ fn pool(state: &AppState) -> Result<sqlx::PgPool, ConsoleError> {
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = principals::console(routes);
     let routes = bots::console(routes);
-    let routes = role_profiles::console(routes);
     let routes = teams::console(routes);
     let routes = secrets::console(routes);
     let routes = oauth::console(routes);

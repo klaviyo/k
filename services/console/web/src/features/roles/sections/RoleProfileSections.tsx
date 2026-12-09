@@ -1,156 +1,86 @@
-import { Suspense, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "react-router";
-import { toast } from "sonner";
+import { Link } from "react-router";
 
+import { useSession } from "@/app/session";
 import { ErrorAlert } from "@/components/alerts";
-import { BackLink } from "@/components/back-link";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { LocalTime } from "@/components/local-time";
-import { PageHeader } from "@/components/page-header";
-import { SlackChannelPicker } from "@/components/slack-channel-picker";
+import { adminSlackChannelLoader, SlackChannelPicker } from "@/components/slack-channel-picker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import { useSession } from "@/app/session";
 import { useSkillList, type SkillSummary } from "@/features/skills/api";
 import { useTeams } from "@/features/teams/api";
-import { TeamBadge } from "@/features/teams/sections/TeamBadge";
 import { errorMessage } from "@/lib/api";
 
 import {
   ROLE_HARNESSES,
   ROLE_REASONING_LEVELS,
-  addRoleGrant,
   addRoleBinding,
-  deleteRoleProfile,
   linkRoleSkill,
-  removeRoleGrant,
   removeRoleBinding,
   removeRoleSkill,
-  roleChannelLoader,
-  updateRoleProfile,
-  useAttachableSecrets,
-  useRoleGrants,
+  updateRole,
   useRoleHistory,
-  useRoleProfile,
   type RoleBinding,
-  type RoleProfile,
+  type RoleDetail,
   type RoleRevision,
 } from "../api";
 
 const DEFAULT_OPTION = "__default__";
 
-export default function RoleProfileDetailPage() {
-  const { id = "" } = useParams();
-  return (
-    <Suspense fallback={<div className="text-sm text-muted-foreground">Loading role...</div>}>
-      <RoleProfileDetail key={id} id={id} />
-    </Suspense>
-  );
-}
+export type RunAction = (action: () => Promise<unknown>, done?: string) => Promise<boolean>;
 
-function RoleProfileDetail({ id }: { id: string }) {
-  const { data: role } = useRoleProfile(id);
-  const qc = useQueryClient();
-  const navigate = useNavigate();
-  const { acting_admin: admin } = useSession();
-  const [error, setError] = useState<string | null>(null);
-
-  /** Runs one write and shows its failure above the sections. */
-  async function run(action: () => Promise<unknown>, done?: string) {
-    setError(null);
-    try {
-      await action();
-      if (done) toast.success(done);
-      return true;
-    } catch (err) {
-      setError(errorMessage(err));
-      toast.error(errorMessage(err));
-      return false;
-    }
+export function RoleSettingsSection({ role, run, admin }: { role: RoleDetail; run: RunAction; admin: boolean }) {
+  if (!admin) {
+    const items = [
+      ["Description", role.description || "—"],
+      ["Harness", role.harness || "Default"],
+      ["Model", role.model || "Default"],
+      ["Reasoning effort", role.reasoning_effort || "Default"],
+      ["Repositories", role.repos.join("\n") || "—"],
+    ];
+    return (
+      <Card className="space-y-4 p-6">
+        <h2 className="text-base font-semibold">Settings</h2>
+        <dl className="grid gap-4 sm:grid-cols-2">
+          {items.map(([label, value]) => (
+            <div key={label} className="space-y-1">
+              <dt className="text-sm font-medium">{label}</dt>
+              <dd className="break-words whitespace-pre-wrap text-sm text-muted-foreground">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      </Card>
+    );
   }
-
   return (
-    <div className="space-y-6">
-      <BackLink to="/console/my-roles">Roles</BackLink>
-      <PageHeader
-        title={role.name || role.foreign_id || role.id}
-        subtitle={role.team ? <TeamBadge team={role.team} /> : role.assign_by_default ? "Default role" : undefined}
-        actions={admin && (
-          <ConfirmDialog
-            trigger={<Button variant="destructive">Delete role</Button>}
-            title={`Delete ${role.name || role.foreign_id || role.id}?`}
-            description="This removes the role's bindings and grants. Skills owned by the role return to their authors."
-            confirmLabel="Delete role"
-            onConfirm={async () => {
-              if (await run(() => deleteRoleProfile(qc, id), "Role deleted.")) navigate("/console/my-roles");
-            }}
-          />
-        )}
-      />
-      {error && <ErrorAlert>{error}</ErrorAlert>}
-      {admin ? (
-        <SettingsSection
-          key={JSON.stringify([
-            role.id,
-            role.name,
-            role.team?.id ?? null,
-            role.description,
-            role.harness,
-            role.model,
-            role.reasoning_effort,
-            role.repos,
-          ])}
-          role={role}
-          run={run}
-        />
-      ) : (
-        <ReadOnlySettings role={role} />
-      )}
-      <SkillsSection role={role} run={run} admin={admin} />
-      <BindingsSection role={role} run={run} admin={admin} />
-      <SecretsSection role={role} run={run} admin={admin} />
-      <HistorySection id={role.id} />
-    </div>
+    <EditableSettings
+      key={JSON.stringify([
+        role.id,
+        role.team?.id ?? null,
+        role.description,
+        role.harness,
+        role.model,
+        role.reasoning_effort,
+        role.repos,
+      ])}
+      role={role}
+      run={run}
+    />
   );
 }
 
-type Run = (action: () => Promise<unknown>, done?: string) => Promise<boolean>;
-
-function ReadOnlySettings({ role }: { role: RoleProfile }) {
-  const settings = [
-    ["Description", role.description || "—"],
-    ["Harness", role.harness || "Default"],
-    ["Model", role.model || "Default"],
-    ["Reasoning effort", role.reasoning_effort || "Default"],
-    ["Repositories", role.repos.join("\n") || "—"],
-  ];
-  return (
-    <Card className="space-y-4 p-6">
-      <h2 className="text-base font-semibold">Settings</h2>
-      <dl className="grid gap-4 sm:grid-cols-2">
-        {settings.map(([label, value]) => (
-          <div key={label} className="space-y-1">
-            <dt className="text-sm font-medium">{label}</dt>
-            <dd className="break-words whitespace-pre-wrap text-sm text-muted-foreground">{value}</dd>
-          </div>
-        ))}
-      </dl>
-    </Card>
-  );
-}
-
-function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
+function EditableSettings({ role, run }: { role: RoleDetail; run: RunAction }) {
   const qc = useQueryClient();
   const teams = useTeams();
   const [team, setTeam] = useState(role.team?.id ?? DEFAULT_OPTION);
-  const [name, setName] = useState(role.name ?? "");
   const [description, setDescription] = useState(role.description ?? "");
   const [harness, setHarness] = useState<string | null>(role.harness);
   const [model, setModel] = useState(role.model ?? "");
@@ -165,8 +95,7 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
     const teamChanged = team !== initialTeam;
     await run(
       () =>
-        updateRoleProfile(qc, role.id, {
-          name,
+        updateRole(qc, role.id, {
           ...(teamChanged ? { team_id: team === DEFAULT_OPTION ? null : team } : {}),
           description: description.trim() || null,
           harness,
@@ -189,25 +118,31 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
         {teams.isError && <ErrorAlert>{errorMessage(teams.error)}</ErrorAlert>}
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-1.5">
-            <Label htmlFor="role-name">Name</Label>
-            <Input id="role-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required />
-          </div>
-          <div className="space-y-1.5">
             <Label htmlFor="role-description">Description</Label>
             <Input id="role-description" value={description} onChange={(e) => setDescription(e.target.value)} />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="role-team">Team</Label>
-            <Select value={team} onValueChange={setTeam} disabled={role.assign_by_default || teams.isPending || teams.isError}>
-              <SelectTrigger id="role-team" className="w-full"><SelectValue /></SelectTrigger>
+            <Select
+              value={team}
+              onValueChange={setTeam}
+              disabled={role.assign_by_default || teams.isPending || teams.isError}
+            >
+              <SelectTrigger id="role-team" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value={DEFAULT_OPTION}>None (Admin-only)</SelectItem>
                 {(teams.data ?? []).map((option) => (
-                  <SelectItem key={option.id} value={option.id}>{option.name}</SelectItem>
+                  <SelectItem key={option.id} value={option.id}>
+                    {option.name}
+                  </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-            {role.assign_by_default && <p className="text-xs text-muted-foreground">Default roles cannot belong to a team.</p>}
+            {role.assign_by_default && (
+              <p className="text-xs text-muted-foreground">Default roles cannot belong to a team.</p>
+            )}
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="role-harness">Harness</Label>
@@ -254,7 +189,7 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
               placeholder="Default"
               className="font-mono"
             />
-            <p className="text-xs text-muted-foreground">Replaces the model a message asks for.</p>
+            <p className="text-xs text-muted-foreground">Default model when a message doesn&apos;t specify one.</p>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="role-repos">Repositories</Label>
@@ -276,21 +211,19 @@ function SettingsSection({ role, run }: { role: RoleProfile; run: Run }) {
   );
 }
 
-function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
+export function RoleSkillsSection({ role, run, admin }: { role: RoleDetail; run: RunAction; admin: boolean }) {
   const qc = useQueryClient();
   const session = useSession();
   const [importing, setImporting] = useState(false);
-  const skillPath = (skill: RoleProfile["skills"][number]) =>
-    skill.owned ? `/console/my-roles/${role.id}/skills/${skill.id}` : `/console/skills/${skill.id}`;
+  const skillPath = (skill: RoleDetail["skills"][number]) =>
+    skill.owned ? `/console/roles/${role.id}/skills/${skill.id}` : `/console/skills/${skill.id}`;
 
   return (
     <Card className="space-y-4 p-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <h2 className="text-base font-semibold">Skills</h2>
-          <p className="text-sm text-muted-foreground">
-            Skills available to the agent when it uses this role.
-          </p>
+          <p className="text-sm text-muted-foreground">Skills available to the agent when it uses this role.</p>
         </div>
         {admin && (
           <div className="flex shrink-0 items-center gap-2">
@@ -298,7 +231,7 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
               Import skill
             </Button>
             <Button asChild>
-              <Link to={`/console/my-roles/${role.id}/skills/new`}>New skill</Link>
+              <Link to={`/console/roles/${role.id}/skills/new`}>New skill</Link>
             </Button>
           </div>
         )}
@@ -323,35 +256,36 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
                 </div>
                 <div className="truncate text-xs text-muted-foreground">{skill.description}</div>
               </div>
-              {admin && (skill.owned ? (
-                <>
-                  <Button asChild variant="ghost" size="sm">
-                    <Link to={`${skillPath(skill)}/edit`}>Edit</Link>
+              {admin &&
+                (skill.owned ? (
+                  <>
+                    <Button asChild variant="ghost" size="sm">
+                      <Link to={`${skillPath(skill)}/edit`}>Edit</Link>
+                    </Button>
+                    <ConfirmDialog
+                      trigger={
+                        <Button type="button" variant="ghost" size="sm">
+                          Delete
+                        </Button>
+                      }
+                      title={`Delete ${skill.name}?`}
+                      description="This archives the skill and removes it from the role."
+                      confirmLabel="Delete skill"
+                      onConfirm={async () => {
+                        await run(() => removeRoleSkill(qc, role.id, skill.id));
+                      }}
+                    />
+                  </>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => run(() => removeRoleSkill(qc, role.id, skill.id))}
+                  >
+                    Remove
                   </Button>
-                  <ConfirmDialog
-                    trigger={
-                      <Button type="button" variant="ghost" size="sm">
-                        Delete
-                      </Button>
-                    }
-                    title={`Delete ${skill.name}?`}
-                    description="This archives the skill and removes it from the role."
-                    confirmLabel="Delete skill"
-                    onConfirm={async () => {
-                      await run(() => removeRoleSkill(qc, role.id, skill.id));
-                    }}
-                  />
-                </>
-              ) : (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => run(() => removeRoleSkill(qc, role.id, skill.id))}
-                >
-                  Remove
-                </Button>
-              ))}
+                ))}
             </li>
           ))}
         </ul>
@@ -368,7 +302,6 @@ function SkillsSection({ role, run, admin }: { role: RoleProfile; run: Run; admi
   );
 }
 
-/** Search shared catalog skills and link one to the role. */
 function ImportSkillSheet({
   open,
   onOpenChange,
@@ -391,7 +324,7 @@ function ImportSkillSheet({
         <SheetHeader>
           <SheetTitle>Import skill</SheetTitle>
           <SheetDescription>
-            Link a shared catalog skill to this role. It will be listed for agents running on this role's bound
+            Link a shared catalog skill to this role. It will be listed for agents running on this role&apos;s bound
             surfaces.
           </SheetDescription>
         </SheetHeader>
@@ -430,10 +363,8 @@ function ImportSkillSheet({
   );
 }
 
-/** Channels only: a role is bound to a channel, never to a DM or a person's Slack id. */
 const SLACK_CHANNEL_PATTERN = /^[CG][A-Z0-9]{8,}$/;
 
-/** Principal kinds that are places the agent works, not people. */
 const BINDING_KINDS: Record<string, string> = {
   slack_channel: "Slack channel",
   discord_channel: "Discord channel",
@@ -450,18 +381,17 @@ function bindingLabel(binding: RoleBinding): string {
   return binding.name || binding.foreign_id || binding.principal_id;
 }
 
-function BindingsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
+export function RoleBindingsSection({ role, run, admin }: { role: RoleDetail; run: RunAction; admin: boolean }) {
   const qc = useQueryClient();
   const [channel, setChannel] = useState("");
   const [channelPickerKey, setChannelPickerKey] = useState(0);
+  const loadOptions = useMemo(() => adminSlackChannelLoader(), []);
 
   return (
     <Card className="space-y-4 p-6">
       <div>
         <h2 className="text-base font-semibold">Bindings</h2>
-        <p className="text-sm text-muted-foreground">
-          Places where the agent uses this role.
-        </p>
+        <p className="text-sm text-muted-foreground">Places where the agent uses this role.</p>
       </div>
       {role.bindings.length === 0 ? (
         <p className="text-sm text-muted-foreground">No bindings.</p>
@@ -499,7 +429,7 @@ function BindingsSection({ role, run, admin }: { role: RoleProfile; run: Run; ad
           <div className="min-w-0 flex-1">
             <SlackChannelPicker
               key={channelPickerKey}
-              loadOptions={roleChannelLoader}
+              loadOptions={loadOptions}
               value=""
               onChange={setChannel}
               pattern={SLACK_CHANNEL_PATTERN}
@@ -516,91 +446,24 @@ function BindingsSection({ role, run, admin }: { role: RoleProfile; run: Run; ad
   );
 }
 
-function SecretsSection({ role, run, admin }: { role: RoleProfile; run: Run; admin: boolean }) {
-  const qc = useQueryClient();
-  const grants = useRoleGrants(role.id);
-  const attachable = useAttachableSecrets(admin);
-  const granted = new Set((grants.data ?? []).map((grant) => grant.grantable?.id));
-  const options = (attachable.data ?? []).filter((secret) => !granted.has(secret.id));
-  const [selected, setSelected] = useState("");
-
-  return (
-    <Card className="space-y-4 p-6">
-      <h2 className="text-base font-semibold">Secrets</h2>
-      {grants.isError ? (
-        <ErrorAlert>{errorMessage(grants.error)}</ErrorAlert>
-      ) : grants.isPending ? (
-        <p className="text-sm text-muted-foreground">Loading secrets...</p>
-      ) : (
-        <ul className="divide-y rounded-md border">
-          {(grants.data ?? []).map((grant) => (
-            <li key={grant.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-              <span className="min-w-0 flex-1 truncate">
-                {grant.grantable?.name || grant.grantable?.foreign_id || grant.grantable?.id || grant.id}
-              </span>
-              {grant.grantable && <Badge variant="outline">{grant.grantable.kind_label}</Badge>}
-              {admin && <Button type="button" variant="ghost" size="sm" onClick={() => run(() => removeRoleGrant(qc, role.id, grant.id))}>
-                Remove
-              </Button>}
-            </li>
-          ))}
-          {(grants.data ?? []).length === 0 && (
-            <li className="px-3 py-2 text-sm text-muted-foreground">No secrets attached.</li>
-          )}
-        </ul>
-      )}
-      {admin && attachable.isError && <ErrorAlert>{errorMessage(attachable.error)}</ErrorAlert>}
-      {admin && attachable.isSuccess && (
-        <form
-          className="flex max-w-md items-center gap-2"
-          onSubmit={async (event) => {
-            event.preventDefault();
-            if (await run(() => addRoleGrant(qc, role.id, selected))) setSelected("");
-          }}
-        >
-          <Select value={selected} onValueChange={setSelected} disabled={options.length === 0}>
-            <SelectTrigger className="w-full" aria-label="Secret to attach">
-              <SelectValue placeholder={options.length === 0 ? "No secrets to attach" : "Choose a secret"} />
-            </SelectTrigger>
-            <SelectContent>
-              {options.map((secret) => (
-                <SelectItem key={secret.id} value={secret.id}>
-                  {secret.name || secret.id}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Button type="submit" variant="outline" disabled={!selected}>
-            Attach
-          </Button>
-        </form>
-      )}
-    </Card>
-  );
-}
-
 const ACTION_LABELS: Record<string, string> = {
   created: "Created the role",
   updated: "Changed",
+  deleted: "Deleted the role",
   skill_created: "Created skill",
   skill_updated: "Edited skill",
+  skill_linked: "Imported skill",
+  skill_unlinked: "Removed skill",
+  skill_deleted: "Deleted skill",
   binding_added: "Added binding",
   binding_removed: "Removed binding",
-  member_added: "Added member",
-  member_removed: "Removed member",
-  grant_added: "Attached secret",
-  grant_removed: "Removed secret",
+  grant_added: "Granted secret",
+  grant_removed: "Revoked secret",
 };
 
 function revisionSummary(entry: RoleRevision): string {
   const detail = entry.detail;
-  const binding = typeof detail.kind === "string" && detail.kind in BINDING_KINDS;
-  const label =
-    binding && entry.action === "member_added"
-      ? "Added binding"
-      : binding && entry.action === "member_removed"
-        ? "Removed binding"
-        : (ACTION_LABELS[entry.action] ?? entry.action);
+  const label = ACTION_LABELS[entry.action] ?? entry.action;
   if (entry.action === "updated" && Array.isArray(detail.changed)) {
     return `${label} ${detail.changed.join(", ").replace(/_/g, " ")}`;
   }
@@ -609,15 +472,15 @@ function revisionSummary(entry: RoleRevision): string {
   return subject ? `${label} ${subject}` : label;
 }
 
-function HistorySection({ id }: { id: string }) {
+export function RoleHistorySection({ id }: { id: string }) {
   const history = useRoleHistory(id);
   const entries = history.data ?? [];
   return (
     <Card className="space-y-4 p-6">
       <h2 className="text-base font-semibold">History</h2>
       {history.isError && <ErrorAlert>{errorMessage(history.error)}</ErrorAlert>}
-      {!history.isError && (
-        history.isLoading ? (
+      {!history.isError &&
+        (history.isLoading ? (
           <p className="text-sm text-muted-foreground">Loading history...</p>
         ) : entries.length === 0 ? (
           <p className="text-sm text-muted-foreground">No history yet.</p>
@@ -631,8 +494,7 @@ function HistorySection({ id }: { id: string }) {
               </li>
             ))}
           </ul>
-        )
-      )}
+        ))}
     </Card>
   );
 }

@@ -5,8 +5,8 @@ use centaur_console_db::{
         admin::replace_default_roles,
         principals::PrincipalError,
         role_profiles::{
-            RoleProfileWrite, create_role_profile, role_is_visible, show_role_profile,
-            update_role_profile, visible_role_ids,
+            ConsoleRoleWrite, create_console_role, role_is_visible, show_console_role,
+            update_console_role,
         },
         teams::{
             TeamWrite, add_member, create_team, delete_team, has_membership, list_teams,
@@ -139,27 +139,28 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
     );
     assert!(has_membership(&pool, *member).await.unwrap());
 
-    let profile = create_role_profile(
+    let profile = create_console_role(
         &pool,
-        &RoleProfileWrite {
-            name: Some("Release".to_owned()),
+        &ConsoleRoleWrite {
+            name: Some(Some("Release".to_owned())),
             team_id: Some(Some(team_oid.clone())),
-            ..RoleProfileWrite::default()
+            ..ConsoleRoleWrite::default()
         },
         *actor,
     )
     .await
     .unwrap();
-    let role_id = Role::decode_oid(&profile.id).unwrap();
+    let role_id = Role::decode_oid(&profile.role.role.id).unwrap();
 
     let owned = show_team(&pool, id, Some(*member)).await.unwrap();
     assert_eq!(owned.team.member_count, 1);
     assert_eq!(owned.team.role_count, 1);
     assert_eq!(owned.members[0].email, *email);
     assert_eq!(owned.roles[0].id, role_id);
-    assert_eq!(
-        visible_role_ids(&pool, Some(*member)).await.unwrap(),
-        [role_id]
+    assert!(
+        role_is_visible(&pool, role_id, Some(*member))
+            .await
+            .unwrap()
     );
     assert!(
         !role_is_visible(&pool, role_id, Some(*outsider))
@@ -167,7 +168,7 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
             .unwrap()
     );
     assert!(
-        show_role_profile(&pool, role_id, Some(*outsider))
+        show_console_role(&pool, role_id, Some(*outsider))
             .await
             .is_err()
     );
@@ -192,24 +193,23 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
         Err(PrincipalError::Validation(errors)) if !errors["default_role_ids"].is_empty()
     ));
 
-    let org = update_role_profile(
+    let org = update_console_role(
         &pool,
         role_id,
-        &RoleProfileWrite {
+        &ConsoleRoleWrite {
             team_id: Some(None),
-            ..RoleProfileWrite::default()
+            ..ConsoleRoleWrite::default()
         },
         *actor,
     )
     .await
     .unwrap();
-    assert!(org.team.is_none());
-    assert!(org.updated_at > profile.updated_at);
+    assert!(org.role.role.team.is_none());
+    assert!(org.role.role.updated_at > profile.role.role.updated_at);
     assert!(
-        visible_role_ids(&pool, Some(*member))
+        !role_is_visible(&pool, role_id, Some(*member))
             .await
             .unwrap()
-            .is_empty()
     );
 
     sqlx::query("UPDATE roles SET assign_by_default = true WHERE id = $1")
@@ -217,12 +217,12 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
         .execute(&pool)
         .await
         .unwrap();
-    let reassigned = update_role_profile(
+    let reassigned = update_console_role(
         &pool,
         role_id,
-        &RoleProfileWrite {
+        &ConsoleRoleWrite {
             team_id: Some(Some(team_oid)),
-            ..RoleProfileWrite::default()
+            ..ConsoleRoleWrite::default()
         },
         *actor,
     )

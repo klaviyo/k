@@ -1933,8 +1933,8 @@ the additions listed here. The additions exist only under `/api/v1/console`.
 | `/api/v1/console/broker_credentials[/:id]` (index, show, create, update, destroy) | [Broker credentials](#broker-credentials) | [Broker credential fields](#console-broker-credentials) |
 | `/api/v1/console/oauth_apps[/:id]` (index, show, create, update, destroy), plus `credentials`, `provider_details`, `presets/:provider` | [OAuth apps](#oauth-apps) | [OAuth app fields and actions](#console-oauth-apps) |
 | `/api/v1/console/principals[/:id]` (index, show, create, update, destroy), `…/roles`, `…/grants`, `…/effective_grants`, `…/slack_channel_permissions` | [Principals](#principals), [role assignments](#role-assignments) | [Principal views and actions](#console-principals) |
-| `/api/v1/console/roles[/:id]` (index, show, create, update, destroy), `…/grants`, `…/slack_channel_permissions` | [Roles](#roles) | [Role filters and actions](#console-roles) |
-| `/api/v1/console/teams`, `/api/v1/console/role_profiles` | — | [Teams and role profiles](#teams-and-role-profiles) |
+| `/api/v1/console/roles[/:id]` (index, show, create, update, destroy), `…/grants`, `…/slack_channel_permissions`, `…/skills`, `…/bindings`, `…/history` | [Roles](#roles) | [Console roles](#console-roles) |
+| `/api/v1/console/teams[/:id]` | — | [Teams](#teams) |
 | `GET`/`POST`/`DELETE` `/api/v1/console/grants[/:id]`, `GET /api/v1/console/{principals,roles}/:id/grants` | [Grants](#grants) | Every grant payload adds `grantable` (below) |
 
 Grant payloads in the console API add a summary of the secret, never its
@@ -2093,43 +2093,43 @@ The console principal payload is the bearer payload plus `kind`,
 
 #### Console roles
 
-Role payloads include an owning `team` summary (`id`, `slug`, `name`) or `null`.
+Console role payloads include profile settings (`assign_by_default`, `description`, `harness`, `model`, `reasoning_effort`, `repos`) and an owning `team` summary (`id`, `slug`, `name`) or `null`; single-role responses also include linked `skills` and surface `bindings`. Active team members can read roles owned by their teams (out-of-scope reads return `404`); Console admins can read all roles and perform all writes (non-admin writes return `403` with `admin_required`).
 
-| Method | Path | Notes |
-|---|---|---|
-| `GET` | `/api/v1/console/roles` | List. Besides `labels[k]=v` and pagination: `q` matches `name` or `foreign_id` (case-insensitive substring), and `exclude_principal=<principal oid>` omits roles already assigned to that principal, across all pages (an unknown principal is a `404`). |
-| `GET` | `/api/v1/console/roles/:id` | Fetch one. |
-| `POST` | `/api/v1/console/roles` | Create. |
-| `PUT`/`PATCH` | `/api/v1/console/roles/:id` | [Upsert](#upsert-put--patch). |
-| `DELETE` | `/api/v1/console/roles/:id` | Delete; cascades as the bearer endpoint. |
-| `GET` | `/api/v1/console/roles/:role_id/grants` | [Grants](#list-by-grantee) attached to the role, with `grantable`. |
-| `PUT` | `/api/v1/console/roles/:id/slack_channel_permissions` | Replace the role's Slack channel permissions with `data.slack_channel_permissions`. Rows are keyed by `channel_id`. An unchanged submission writes nothing; a change bumps the sync config of every principal holding the role. Returns the stored rows. `422` if a row has no permission enabled. |
-| `DELETE` | `/api/v1/console/roles/:id/slack_channel_permissions/:channel_id` | Delete one role Slack channel permission. `204`; `404` if absent. |
+| Method | Path | Access | Notes |
+|---|---|---|---|
+| `GET` | `/api/v1/console/roles` | Active user | List visible roles. Besides `labels[k]=v` and pagination: `q` matches `name` or `foreign_id` (case-insensitive substring), and `exclude_principal=<principal oid>` (admin) omits roles already assigned to that principal. |
+| `GET` | `/api/v1/console/roles/:id` | Active user | Role details, settings, linked skills, surface bindings, and Slack channel permissions. |
+| `POST` | `/api/v1/console/roles` | Admin | Create with optional `foreign_id`, `name`, `labels`, `team_id`, and settings (`description`, `harness`, `model`, `reasoning_effort`, `repos`). Returns `201`. |
+| `PATCH` | `/api/v1/console/roles/:id` | Admin | Update supplied identity, labels, `team_id` (`null` clears ownership), or profile settings. A team-owned role cannot be assigned by default (`422`). |
+| `DELETE` | `/api/v1/console/roles/:id` | Admin | Delete the role and its assignments and grants. Role-owned skills return to their authors. Deletion is recorded in retained role history. Returns `204`. |
+| `GET` | `/api/v1/console/roles/:role_id/grants` | Active user | [Grants](#list-by-grantee) attached to the role, with `grantable`. |
+| `PUT` | `/api/v1/console/roles/:id/slack_channel_permissions` | Admin | Replace the role's Slack channel permissions with `data.slack_channel_permissions`. Returns the stored rows. `422` if a row has no permission enabled. |
+| `DELETE` | `/api/v1/console/roles/:id/slack_channel_permissions/:channel_id` | Admin | Delete one role Slack channel permission. `204`; `404` if absent. |
+| `GET` | `/api/v1/console/roles/:id/skills/:skill_id` | Active user | Role-owned skill with its instructions. |
+| `POST` | `/api/v1/console/roles/:id/skills` | Admin | Create and link a role-owned skill (`name`, `description`, `instructions`). Returns `201`. |
+| `POST` | `/api/v1/console/roles/:id/skills/link` | Admin | Link an active `shared` catalog skill by `skill_id`. Returns the role with `201`. |
+| `PATCH` | `/api/v1/console/roles/:id/skills/:skill_id` | Admin | Edit a role-owned skill. Pass `lock_version` to detect concurrent edits. |
+| `DELETE` | `/api/v1/console/roles/:id/skills/:skill_id` | Admin | Unlink a catalog skill, or archive and remove a role-owned skill. Returns `204`. |
+| `POST` | `/api/v1/console/roles/:id/bindings` | Admin | Bind a runtime surface by exactly one of `slack_channel_id` (binds the canonical `slack-channel-<channel_id>` principal, creating it if needed) or `principal_id` (`slack_channel`, `discord_channel`, `teams_conversation`, `linear_issue`). Returns the role with `201`. |
+| `DELETE` | `/api/v1/console/roles/:id/bindings/:principal_id` | Admin | Remove the surface binding by principal OID. Returns `204`. |
+| `GET` | `/api/v1/console/roles/:id/history` | Active user | Role revisions, newest first. |
 
-### Teams and role profiles
+### Teams
 
 A team groups Console accounts for ownership and read access. Runtime role
-assignments belong to principals independently of team membership. A role may
-have one owning team. Roles without owners are visible to Console admins.
-
-All paths below are relative to `/api/v1/console`. Endpoints with a request
-body accept a `{"data": {...}}` envelope. Active team members can read their
-teams and the role profiles those teams own. Console admins can read every
-team and role and perform all writes. Out-of-scope reads return `404`.
-A non-admin request to an admin endpoint returns `403` with
-`error.details.reason = "admin_required"`.
-
-#### Teams
+assignments belong to principals independently of team membership. Active team
+members can read their teams; Console admins can read every team and perform
+all writes. Out-of-scope reads return `404`.
 
 | Method | Path | Access | Response or request |
 |---|---|---|---|
-| `GET` | `/teams` | Active user | List of visible teams. |
-| `GET` | `/teams/:id` | Active user | Team with member roster and role summaries. |
-| `POST` | `/teams` | Admin | Create from `name`, optional `slug`, and optional `description`. Returns `201`. |
-| `PATCH` | `/teams/:id` | Admin | Update `name`, `slug`, or `description`. Send `description: null` to clear it. |
-| `DELETE` | `/teams/:id` | Admin | Returns `204`. Returns `422` if roles still belong to the team. |
-| `POST` | `/teams/:id/members` | Admin | Add an active Console user by `email`. Repeating the request returns the existing membership with `201`. |
-| `DELETE` | `/teams/:id/members/:user_id` | Admin | Remove the team membership by Console user OID. Returns `204`. |
+| `GET` | `/api/v1/console/teams` | Active user | List of visible teams. |
+| `GET` | `/api/v1/console/teams/:id` | Active user | Team with member roster and role summaries. |
+| `POST` | `/api/v1/console/teams` | Admin | Create from `name`, optional `slug`, and optional `description`. Returns `201`. |
+| `PATCH` | `/api/v1/console/teams/:id` | Admin | Update `name`, `slug`, or `description`. Send `description: null` to clear it. |
+| `DELETE` | `/api/v1/console/teams/:id` | Admin | Returns `204`. Returns `422` if roles still belong to the team. |
+| `POST` | `/api/v1/console/teams/:id/members` | Admin | Add an active Console user by `email`. Repeating the request returns the existing membership with `201`. |
+| `DELETE` | `/api/v1/console/teams/:id/members/:user_id` | Admin | Remove the team membership by Console user OID. Returns `204`. |
 
 Teams have a `team_…` OID, `slug`, `name`, `description`, `member_count`,
 `role_count`, `created_at`, and `updated_at`. Names are unique after trimming
@@ -2138,38 +2138,6 @@ Creation derives an omitted slug from the name. Member entries include
 `user_id`, `email`, `name`, and `added_at`. Each owned-role summary includes
 `id`, `name`, `description`, `harness`, `model`, `reasoning_effort`,
 `skill_count`, and `binding_count`.
-
-#### Role profiles
-
-| Method | Path | Access | Response or request |
-|---|---|---|---|
-| `GET` | `/role_profiles` | Active user | List of visible role profiles. |
-| `GET` | `/role_profiles/:id` | Active user | Role settings, linked skills, bindings, and owning team. |
-| `POST` | `/role_profiles` | Admin | Create with `name`, optional `team_id`, and optional settings. Returns `201`. |
-| `PATCH` | `/role_profiles/:id` | Admin | Update supplied fields. Omit `team_id` to preserve ownership, pass a team OID to transfer ownership, or pass `null` to clear it. |
-| `DELETE` | `/role_profiles/:id` | Admin | Delete the role and its assignments and grants. Role-owned skills return to their authors. The deletion is recorded in retained role history. Returns `204`. |
-| `GET` | `/role_profiles/:id/skills/:skill_id` | Active user | Role-owned skill with its instructions. |
-| `POST` | `/role_profiles/:id/skills` | Admin | Create and link a role-owned skill with `name`, `description`, and `instructions`. Returns `201`. |
-| `POST` | `/role_profiles/:id/skills/link` | Admin | Link an active shared catalog skill by `skill_id`. Returns the role with `201`. |
-| `PATCH` | `/role_profiles/:id/skills/:skill_id` | Admin | Edit a role-owned skill. Pass its current `lock_version` to detect concurrent edits. |
-| `DELETE` | `/role_profiles/:id/skills/:skill_id` | Admin | Unlink a catalog skill, or archive and remove a role-owned skill. Returns `204`. |
-| `POST` | `/role_profiles/:id/bindings` | Admin | Bind a runtime surface by exactly one of `slack_channel_id` (binds the canonical `slack-channel-<channel_id>` principal, creating it if none exists yet) or `principal_id`. Returns the role with `201`. |
-| `DELETE` | `/role_profiles/:id/bindings/:principal_id` | Admin | Remove the surface binding by principal OID. Returns `204`. |
-| `GET` | `/role_profiles/:id/grants` | Active user | List grants with grantable secret metadata. |
-| `POST` | `/role_profiles/:id/grants` | Admin | Attach a static secret by `static_secret_id`. Returns `201`. |
-| `DELETE` | `/role_profiles/:id/grants/:grant_id` | Admin | Revoke a grant belonging to the role. Returns `204`. |
-| `GET` | `/role_profiles/:id/history` | Active user | Role revisions, newest first. |
-| `GET` | `/role_profiles/attachable_secrets` | Admin | Metadata for static secrets without a broker credential. |
-| `GET` | `/role_profiles/slack_channel_options` | Admin | Slack channel options, filtered by optional `q`. |
-
-Role settings are `description`, `harness`, `model`, `reasoning_effort`, and
-`repos`. Linked catalog skills must be active and `shared` (private catalog
-skills cannot be linked; create a role-owned skill for role-scoped
-instructions). Profile responses include `team` as `{ "id", "slug", "name" }`
-or `null`. Bindings are limited to Slack channels, Discord channels, Teams
-conversations, and Linear issues. A team-owned role cannot be assigned by
-default, and a default role cannot be assigned a team. Both conflicting writes
-return `422`.
 
 ### Secrets (all kinds)
 

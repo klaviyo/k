@@ -1,15 +1,28 @@
+import { Suspense } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
-import { Link } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
+import { toast } from "sonner";
 import { z } from "zod";
 
 import { ErrorAlert } from "@/components/alerts";
+import { BackLink } from "@/components/back-link";
 import { TextareaField, TextField } from "@/components/form/fields";
 import { applyApiErrors } from "@/components/form/form-errors";
+import { PageHeader } from "@/components/page-header";
+import { RequireAccess } from "@/components/require-access";
 import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/lib/api";
 
-import type { RoleOwnedSkill, RoleSkillInput } from "../api";
+import {
+  createRoleSkill,
+  updateRoleSkill,
+  useRole,
+  useRoleSkill,
+  type RoleOwnedSkill,
+  type RoleSkillInput,
+} from "../api";
 
 const schema = z.object({
   name: z.string().trim().min(1, "can't be blank").max(64, "is too long (maximum is 64 characters)"),
@@ -20,16 +33,86 @@ const schema = z.object({
 type Values = z.infer<typeof schema>;
 const FIELDS = ["name", "description", "instructions"] as const;
 
-interface RoleSkillFormProps {
-  /** The skill being edited; absent when creating one. */
-  skill?: RoleOwnedSkill;
-  /** Persist; throw the ApiError to show it on the form. */
-  onSubmit: (input: RoleSkillInput) => Promise<void>;
-  cancelTo: string;
+export default function RoleSkillEditorPage() {
+  const { id = "", skillId } = useParams();
+  return (
+    <RequireAccess allowed={(me) => me.acting_admin}>
+      <Suspense fallback={null}>
+        {skillId ? <EditRoleSkill id={id} skillId={skillId} /> : <NewRoleSkill id={id} />}
+      </Suspense>
+    </RequireAccess>
+  );
 }
 
-/** A skill that belongs to a role: there is nobody to share it with and nowhere to list it. */
-export function RoleSkillForm({ skill, onSubmit, cancelTo }: RoleSkillFormProps) {
+function NewRoleSkill({ id }: { id: string }) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { data: role } = useRole(id);
+  const roleName = role.name || role.foreign_id || role.id;
+  const rolePath = `/console/roles/${role.id}`;
+
+  return (
+    <>
+      <div className="mb-2">
+        <BackLink to={rolePath}>{`back to ${roleName}`}</BackLink>
+      </div>
+      <PageHeader
+        title="New Skill"
+        subtitle={`This skill belongs to ${roleName}. Team members can read it from the role.`}
+      />
+      <RoleSkillForm
+        cancelTo={rolePath}
+        onSubmit={async (input) => {
+          await createRoleSkill(queryClient, role.id, input);
+          toast.success("Skill created.");
+          navigate(rolePath);
+        }}
+      />
+    </>
+  );
+}
+
+function EditRoleSkill({ id, skillId }: { id: string; skillId: string }) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { data: role } = useRole(id);
+  const { data: skill } = useRoleSkill(id, skillId);
+  const roleName = role.name || role.foreign_id || role.id;
+  const rolePath = `/console/roles/${role.id}`;
+
+  return (
+    <>
+      <div className="mb-2">
+        <BackLink to={rolePath}>{`back to ${roleName}`}</BackLink>
+      </div>
+      <PageHeader
+        title="Edit Skill"
+        documentTitle={`Edit ${skill.name}`}
+        subtitle={`This skill belongs to ${roleName}.`}
+      />
+      <RoleSkillForm
+        key={skill.lock_version}
+        skill={skill}
+        cancelTo={rolePath}
+        onSubmit={async (input) => {
+          await updateRoleSkill(queryClient, role.id, skill.id, input);
+          toast.success("Skill saved.");
+          navigate(rolePath);
+        }}
+      />
+    </>
+  );
+}
+
+function RoleSkillForm({
+  skill,
+  onSubmit,
+  cancelTo,
+}: {
+  skill?: RoleOwnedSkill;
+  onSubmit: (input: RoleSkillInput) => Promise<void>;
+  cancelTo: string;
+}) {
   const form = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {

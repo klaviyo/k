@@ -85,7 +85,7 @@ function TeamDetail({ id }: { id: string }) {
           <h2 className="text-base font-semibold">Roles</h2>
           {me.acting_admin && (
             <Button asChild size="sm">
-              <Link to={`/console/my-roles/new?team=${encodeURIComponent(id)}`}>New Role</Link>
+              <Link to={`/console/roles/new?team=${encodeURIComponent(id)}`}>New Role</Link>
             </Button>
           )}
         </div>
@@ -96,7 +96,7 @@ function TeamDetail({ id }: { id: string }) {
             {team.roles.map((role) => (
               <li key={role.id} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
                 <div className="min-w-0 flex-1">
-                  <Link to={`/console/my-roles/${role.id}`} className="font-medium text-primary hover:underline">
+                  <Link to={`/console/roles/${role.id}`} className="font-medium text-primary hover:underline">
                     {role.name ?? role.id}
                   </Link>
                   {role.description && <p className="text-xs text-muted-foreground">{role.description}</p>}

@@ -88,10 +88,8 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
     let roles = principal_roles(pool, row.id).await?;
     let role_permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
-         WHERE role_id IN ( \
-             SELECT role_id FROM principal_roles WHERE principal_id = $1 \
-             UNION SELECT id FROM roles WHERE assign_by_default \
-         ) ORDER BY id"
+         WHERE role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1) \
+         ORDER BY id"
     )))
     .bind(row.id)
     .fetch_all(pool)
@@ -155,7 +153,7 @@ pub fn labels_with_cache(row: &PrincipalRow) -> Value {
     Value::Object(labels)
 }
 
-fn permissions_payload(
+pub(crate) fn permissions_payload(
     rows: &[super::PermissionRow],
     merge: bool,
 ) -> Vec<super::PermissionPayload> {

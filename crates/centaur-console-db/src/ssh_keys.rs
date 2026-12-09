@@ -29,14 +29,9 @@ WITH effective_grants AS (
     WHERE g.principal_id = $1 AND g.ssh_key_secret_id IS NOT NULL
     UNION ALL
     SELECT g.ssh_key_secret_id, g.priority
-    FROM principal_roles AS pr
+    FROM effective_principal_roles AS pr
     JOIN grants AS g ON g.role_id = pr.role_id
     WHERE pr.principal_id = $1 AND g.ssh_key_secret_id IS NOT NULL
-    UNION ALL
-    SELECT g.ssh_key_secret_id, g.priority
-    FROM roles AS r
-    JOIN grants AS g ON g.role_id = r.id
-    WHERE r.assign_by_default AND g.ssh_key_secret_id IS NOT NULL
 ),
 granted AS (
     SELECT ssh_key_secret_id, MAX(priority) AS priority

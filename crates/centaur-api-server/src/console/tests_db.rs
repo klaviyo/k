@@ -2601,7 +2601,7 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
     let role = call(
         &admin,
         Method::POST,
-        "/role_profiles",
+        "/roles",
         json!({ "name": fixture.name("owned-role"), "team_id": team_id }),
         StatusCode::CREATED,
     )
@@ -2609,17 +2609,14 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
     let other_role = call(
         &admin,
         Method::POST,
-        "/role_profiles",
+        "/roles",
         json!({ "name": fixture.name("unowned-role") }),
         StatusCode::CREATED,
     )
     .await;
     let role_id = role["data"]["id"].as_str().unwrap();
-    let role_path = format!("/role_profiles/{role_id}");
-    let other_role_path = format!(
-        "/role_profiles/{}",
-        other_role["data"]["id"].as_str().unwrap()
-    );
+    let role_path = format!("/roles/{role_id}");
+    let other_role_path = format!("/roles/{}", other_role["data"]["id"].as_str().unwrap());
     let skill_path = format!("{role_path}/skills");
     let skill = call(
         &admin, Method::POST, &skill_path,
@@ -2644,14 +2641,7 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
     assert_eq!(team["data"]["roles"][0]["id"], role_id);
     assert_eq!(team["data"]["roles"][0]["skill_count"], 1);
 
-    let roles = call(
-        &member,
-        Method::GET,
-        "/role_profiles",
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
+    let roles = call(&member, Method::GET, "/roles", Value::Null, StatusCode::OK).await;
     assert_eq!(roles["data"].as_array().unwrap().len(), 1);
     assert_eq!(roles["data"][0]["id"], role_id);
     let role = call(
@@ -2664,16 +2654,6 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
     .await;
     assert_eq!(role["data"]["team"]["id"], team_id);
     assert_eq!(role["data"]["bindings"], json!([]));
-    assert!(role["data"].get("members").is_none());
-    let control = call(
-        &admin,
-        Method::GET,
-        &format!("/roles/{role_id}"),
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(control["data"]["team"]["id"], team_id);
     let skill = call(
         &member,
         Method::GET,
@@ -2683,22 +2663,9 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
     )
     .await;
     assert_eq!(skill["data"]["instructions"], "Check the release notes.");
-    call(
-        &member,
-        Method::GET,
-        &grants_path,
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    call(
-        &member,
-        Method::GET,
-        &format!("{role_path}/history"),
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
+    for path in [&grants_path, &format!("{role_path}/history")] {
+        call(&member, Method::GET, path, Value::Null, StatusCode::OK).await;
+    }
 
     for (cookie, path) in [
         (&member, other_team_path),
@@ -2722,27 +2689,25 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
 
     let roster_entry_path = format!("{member_path}/{}", oid("usr", member_id));
     let bindings_path = format!("{role_path}/bindings");
-    let attachable_path = "/role_profiles/attachable_secrets";
     for (method, path) in [
         (Method::POST, "/teams".to_owned()),
         (Method::PATCH, team_path.clone()),
         (Method::DELETE, team_path.clone()),
         (Method::POST, member_path),
         (Method::DELETE, roster_entry_path.clone()),
-        (Method::POST, "/role_profiles".to_owned()),
+        (Method::POST, "/roles".to_owned()),
         (Method::PATCH, role_path.clone()),
         (Method::DELETE, role_path.clone()),
         (Method::POST, skill_path),
-        (Method::PATCH, skill_detail_path),
+        (Method::POST, format!("{role_path}/skills/link")),
+        (Method::PATCH, skill_detail_path.clone()),
+        (Method::DELETE, skill_detail_path),
         (Method::POST, bindings_path.clone()),
         (Method::DELETE, format!("{bindings_path}/prn_invalid")),
-        (Method::POST, grants_path.clone()),
-        (Method::DELETE, format!("{grants_path}/grnt_invalid")),
-        (Method::GET, attachable_path.to_owned()),
-        (
-            Method::GET,
-            "/role_profiles/slack_channel_options".to_owned(),
-        ),
+        (Method::POST, "/grants".to_owned()),
+        (Method::DELETE, "/grants/grnt_invalid".to_owned()),
+        (Method::GET, "/secrets".to_owned()),
+        (Method::GET, "/slack_channels".to_owned()),
     ] {
         let error = call(&member, method, &path, json!({}), StatusCode::FORBIDDEN).await;
         assert_eq!(
@@ -2750,44 +2715,6 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
             "{path}"
         );
     }
-
-    let broker: i64 = sqlx::query_scalar(
-        "INSERT INTO broker_credentials (token_endpoint, created_at, updated_at) \
-         VALUES ('https://example.test/token', now(), now()) RETURNING id",
-    )
-    .fetch_one(&fixture.pool)
-    .await
-    .unwrap();
-    let mut secret_ids = Vec::new();
-    for (author, credential) in [
-        (fixture.admin, None),
-        (outsider_id, None),
-        (fixture.admin, Some(broker)),
-    ] {
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO static_secrets (created_by_id, broker_credential_id, created_at, updated_at) \
-             VALUES ($1, $2, now(), now()) RETURNING id",
-        )
-        .bind(author).bind(credential).fetch_one(&fixture.pool).await.unwrap();
-        secret_ids.push(oid("ssr", id));
-    }
-    let attachable = call(
-        &admin,
-        Method::GET,
-        attachable_path,
-        Value::Null,
-        StatusCode::OK,
-    )
-    .await;
-    let ids: Vec<_> = attachable["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|secret| secret["id"].as_str().unwrap())
-        .collect();
-    assert!(ids.contains(&secret_ids[0].as_str()));
-    assert!(ids.contains(&secret_ids[1].as_str()));
-    assert!(!ids.contains(&secret_ids[2].as_str()));
 
     let blocked = call(
         &admin,

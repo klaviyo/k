@@ -6,7 +6,6 @@ import bots from "@/features/bots";
 import credentials from "@/features/credentials";
 import oauthApps from "@/features/oauth-apps";
 import principals from "@/features/principals";
-import roleProfiles from "@/features/role-profiles";
 import roles from "@/features/roles";
 import secrets from "@/features/secrets";
 import skills from "@/features/skills";
@@ -18,7 +17,6 @@ export const features: FeatureModule[] = [
   bots,
   roles,
   teams,
-  roleProfiles,
   secrets,
   credentials,
   oauthApps,

@@ -218,7 +218,7 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             skills: profile
                 .skills
                 .into_iter()
-                .map(|skill| centaur_session_runtime::RoleRunSkill {
+                .map(|skill| PromptSkill {
                     name: skill.name,
                     description: skill.description,
                 })

@@ -59,7 +59,7 @@ use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
     BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill,
-    RoleRunProfile, RoleRunSkill, SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
+    RoleRunProfile, SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
@@ -1995,10 +1995,7 @@ impl SessionRuntime {
                 ),
                 None => input_lines,
             };
-            let role_model = role_profile
-                .as_ref()
-                .and_then(|profile| profile.model.as_deref())
-                .filter(|model| !model.trim().is_empty());
+            let role_model = role_profile.as_ref().and_then(RoleRunProfile::model);
 
             let claim = if let Some(execution_id) = persisted_execution_id {
                 span.record("centaur.execution_id", execution_id);
@@ -2308,10 +2305,7 @@ impl SessionRuntime {
             .role_profile(thread_key, session.iron_control_principal.as_deref())
             .await;
         let persona_model = self.persona_model(&session);
-        let role_model = role_profile
-            .as_ref()
-            .and_then(|profile| profile.model.as_deref())
-            .filter(|model| !model.trim().is_empty());
+        let role_model = role_profile.as_ref().and_then(RoleRunProfile::model);
 
         let request = persisted_execute_request(&input)?;
         let execution = self
@@ -2379,14 +2373,10 @@ impl SessionRuntime {
         let role_profile = self
             .role_profile(thread_key, session.iron_control_principal.as_deref())
             .await;
-        let role_model = role_profile
-            .as_ref()
-            .and_then(|profile| profile.model.as_deref())
-            .filter(|m| !m.trim().is_empty());
+        let role_model = role_profile.as_ref().and_then(RoleRunProfile::model);
         let role_reasoning = role_profile
             .as_ref()
-            .and_then(|profile| profile.reasoning_effort.as_deref())
-            .filter(|r| !r.trim().is_empty());
+            .and_then(RoleRunProfile::reasoning_effort);
         let line = folded.into_iter().next().expect("exactly one input line");
         // Precedence: named-bot pin > explicit caller model > role default >
         // principal default-bot default (file persona pins override caller).
@@ -6699,11 +6689,8 @@ fn input_lines_with_role(
     profile: &RoleRunProfile,
     first_turn: bool,
 ) -> Vec<String> {
-    let model = profile.model.as_deref().filter(|m| !m.trim().is_empty());
-    let reasoning = profile
-        .reasoning_effort
-        .as_deref()
-        .filter(|r| !r.trim().is_empty());
+    let model = profile.model();
+    let reasoning = profile.reasoning_effort();
     let mut instructions = first_turn.then(|| profile.instructions()).flatten();
     input_lines
         .into_iter()
@@ -6715,9 +6702,7 @@ fn input_lines_with_role(
             let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
                 return line;
             };
-            let before = map.clone();
-            prepend_user_note(&mut map, note.clone());
-            if map == before {
+            if !prepend_user_note(&mut map, note.clone()) {
                 return line;
             }
             instructions = None;
@@ -7390,15 +7375,16 @@ fn input_line_with_session_context(
 /// surface). Notes are added only to `user`
 /// turns whose content is an array of message parts; every other shape is left
 /// untouched.
-fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) {
+fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) -> bool {
     if map.get("type").and_then(Value::as_str) != Some("user") {
-        return;
+        return false;
     }
     let Some(Value::Array(content)) = map.get_mut("message").and_then(|m| m.get_mut("content"))
     else {
-        return;
+        return false;
     };
     content.insert(0, json!({ "type": "text", "text": note }));
+    true
 }
 
 fn merge_session_context(
@@ -10631,11 +10617,11 @@ mod tests {
             reasoning_effort: Some("high".to_owned()),
             repos: vec!["acme/payments".to_owned()],
             skills: vec![
-                RoleRunSkill {
+                PromptSkill {
                     name: "runbook".to_owned(),
                     description: "How to triage a payment alert.".to_owned(),
                 },
-                RoleRunSkill {
+                PromptSkill {
                     name: "refunds".to_owned(),
                     description: "How refunds are issued.".to_owned(),
                 },

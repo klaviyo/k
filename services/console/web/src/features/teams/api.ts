@@ -76,7 +76,6 @@ export async function updateTeam(qc: QueryClient, id: string, data: TeamInput) {
   await api.patch(`${base}/${id}`, { data });
   await Promise.all([
     qc.invalidateQueries({ queryKey: teamKeys.all }),
-    qc.invalidateQueries({ queryKey: ["role-profiles"] }),
     qc.invalidateQueries({ queryKey: ["roles"] }),
   ]);
 }

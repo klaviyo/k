@@ -261,15 +261,13 @@ pub fn harness_auth_fragment(engine: &str, auth_mode: &str) -> Result<Option<Pro
     if engine == "codex" && normalize_auth_mode(auth_mode) == "api_key" {
         return codex_api_key_fragment().map(Some);
     }
-    if engine == "claude-code" && normalize_auth_mode(auth_mode) == "api_key" {
-        return claude_code_api_key_fragment().map(Some);
-    }
     let yaml = match (engine, normalize_auth_mode(auth_mode).as_str()) {
         ("codex", "access_token") => CODEX_ACCESS_TOKEN_FRAGMENT,
         ("hermes", "api_key") => HERMES_API_KEY_FRAGMENT,
         ("openrouter", "api_key") => OPENROUTER_API_KEY_FRAGMENT,
         ("meta-ai", "api_key") => META_AI_API_KEY_FRAGMENT,
         ("google", "api_key") => GOOGLE_GEMINI_API_KEY_FRAGMENT,
+        ("claude-code", "api_key") => CLAUDE_CODE_API_KEY_FRAGMENT,
         ("claude-code", "access_token") => CLAUDE_CODE_ACCESS_TOKEN_FRAGMENT,
         _ => return Ok(None),
     };
@@ -304,42 +302,6 @@ fn codex_api_key_fragment_for_base_url(configured_base_url: Option<&str>) -> Res
         })?;
 
     let mut fragment = load_fragment_str(CODEX_API_KEY_FRAGMENT)?;
-    let rules = &mut fragment.transforms[0].config.secrets[0].rules;
-    if !rules.iter().any(|rule| rule["host"].as_str() == Some(host)) {
-        let mut rule = rules[0].clone();
-        rule["host"] = serde_yaml::Value::String(host.to_owned());
-        rules.insert(0, rule);
-    }
-    Ok(fragment)
-}
-
-fn claude_code_api_key_fragment() -> Result<ProxyFragment> {
-    claude_code_api_key_fragment_for_base_url(std::env::var("ANTHROPIC_BASE_URL").ok().as_deref())
-}
-
-/// The Claude Code API-key fragment, with the host of a configured
-/// `ANTHROPIC_BASE_URL` (a model gateway) added to `api.anthropic.com`, the
-/// same way the Codex fragment follows `OPENAI_BASE_URL`.
-fn claude_code_api_key_fragment_for_base_url(
-    configured_base_url: Option<&str>,
-) -> Result<ProxyFragment> {
-    let base_url = configured_base_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("https://api.anthropic.com");
-    let invalid = |reason: String| IronProxyConfigError::InvalidAnthropicBaseUrl {
-        value: base_url.to_owned(),
-        reason,
-    };
-    let parsed = url::Url::parse(base_url).map_err(|error| invalid(error.to_string()))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(invalid("scheme must be http or https".to_owned()));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| invalid("URL must include a host".to_owned()))?;
-
-    let mut fragment = load_fragment_str(CLAUDE_CODE_API_KEY_FRAGMENT)?;
     let rules = &mut fragment.transforms[0].config.secrets[0].rules;
     if !rules.iter().any(|rule| rule["host"].as_str() == Some(host)) {
         let mut rule = rules[0].clone();
@@ -715,37 +677,6 @@ mod openai_tests {
             codex_api_key_fragment_hosts(Some(" https://us.api.openai.com/v1/ ")),
             ["api.openai.com", "us.api.openai.com"]
         );
-    }
-
-    fn claude_code_api_key_fragment_hosts(base_url: Option<&str>) -> Vec<String> {
-        claude_code_api_key_fragment_for_base_url(base_url)
-            .unwrap()
-            .transforms[0]
-            .config
-            .secrets[0]
-            .rules
-            .iter()
-            .map(|rule| rule["host"].as_str().unwrap().to_owned())
-            .collect()
-    }
-
-    #[test]
-    fn claude_code_api_key_fragment_follows_anthropic_base_url() {
-        assert_eq!(
-            claude_code_api_key_fragment_hosts(None),
-            ["api.anthropic.com"]
-        );
-        assert_eq!(
-            claude_code_api_key_fragment_hosts(Some("https://llm.example.com/anthropic")),
-            ["llm.example.com", "api.anthropic.com"]
-        );
-        assert_eq!(
-            claude_code_api_key_fragment_hosts(Some(" https://api.anthropic.com ")),
-            ["api.anthropic.com"]
-        );
-        let error = claude_code_api_key_fragment_for_base_url(Some("llm.example.com\n- injected"))
-            .unwrap_err();
-        assert!(error.to_string().contains("invalid ANTHROPIC_BASE_URL"));
     }
 
     #[test]

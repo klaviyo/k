@@ -21,6 +21,7 @@ pub use grant::{
     console_grant_payload, console_grant_payload_in, console_show_grant, create_grant,
     destroy_grant, effective_grants, grant_payload, list_grants, show_grant,
 };
+pub(crate) use read::permissions_payload;
 pub use read::{
     ConsolePrincipalPayload, PrincipalPayload, PrincipalView, RolePayload, RoleView,
     SlackChannelOption, SlackChannelOptionPayload, console_principal_payload,
@@ -39,7 +40,9 @@ pub use write::{
     replace_slack_channel_permissions, upsert_principal, upsert_role,
     upsert_slack_channel_permission,
 };
-pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
+pub(crate) use write::{
+    create_principal_in_tx, delete_principal_in_tx, replace_permissions_in_tx, validate_role_fields,
+};
 
 use std::collections::BTreeMap;
 

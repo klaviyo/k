@@ -610,19 +610,21 @@ impl RoleDraft {
 /// stored `labels` value is not always the object the request type guarantees,
 /// so both are checked here while the field rules run on the request built from
 /// the draft.
-async fn validate_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<()> {
+pub(crate) async fn validate_role_fields(
+    conn: &mut PgConnection,
+    role_id: Option<i64>,
+    foreign_id: Option<&str>,
+    labels: &Value,
+) -> Result<()> {
     let mut validation = Validation::new();
 
-    let foreign_id = draft
-        .foreign_id
-        .as_deref()
-        .filter(|foreign_id| !foreign_id.trim().is_empty());
+    let foreign_id = foreign_id.filter(|foreign_id| !foreign_id.trim().is_empty());
     if let Some(foreign_id) = foreign_id.filter(|id| !id.starts_with(ROLE_RESERVED_PREFIX)) {
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM roles WHERE foreign_id = $1 AND id <> $2)",
         )
         .bind(foreign_id)
-        .bind(draft.id.unwrap_or(0))
+        .bind(role_id.unwrap_or(0))
         .fetch_one(&mut *conn)
         .await?;
         if taken {
@@ -634,11 +636,15 @@ async fn validate_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<()>
         foreign_id: foreign_id.map(str::to_owned),
         ..RoleWrite::default()
     });
-    if !draft.labels.is_object() {
+    if !labels.is_object() {
         validation.add("labels", "must be a hash");
     }
     validation.into_result()?;
     Ok(())
+}
+
+async fn validate_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<()> {
+    validate_role_fields(conn, draft.id, draft.foreign_id.as_deref(), &draft.labels).await
 }
 
 async fn insert_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<RoleRow> {
@@ -980,7 +986,7 @@ fn validate_permission_row(row: &PermissionDraft) -> std::result::Result<(), cra
     row.validate_fields()
 }
 
-async fn replace_permissions_in_tx(
+pub(crate) async fn replace_permissions_in_tx(
     conn: &mut PgConnection,
     owner: Grantee,
     rows: &[PermissionWrite],

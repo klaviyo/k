@@ -2161,12 +2161,16 @@ pub async fn catalog_skill_by_name(
     Ok(rows.into_iter().next())
 }
 
-/// SQL: skill ids linked to any role held by principal `{principal}`.
+/// SQL: skill ids a role held by principal `{principal}` gives it: each link
+/// to a shared catalog skill, or to a skill the linking role owns. A linked
+/// catalog skill its owner later makes private stops reaching the role.
 fn role_skills_of_principal(principal: &str) -> String {
     format!(
         "SELECT rs.skill_id FROM role_skills rs \
          JOIN effective_principal_roles epr ON epr.role_id = rs.role_id \
-         WHERE epr.principal_id = {principal}"
+         JOIN skills linked ON linked.id = rs.skill_id \
+         WHERE epr.principal_id = {principal} \
+           AND (linked.visibility = 'shared' OR linked.role_id = rs.role_id)"
     )
 }
 

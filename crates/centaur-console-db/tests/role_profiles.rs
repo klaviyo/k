@@ -626,3 +626,84 @@ async fn a_skill_created_on_a_role_is_reached_only_through_the_role() {
     );
     assert_eq!(history.last().unwrap().action, "created");
 }
+
+#[tokio::test]
+async fn a_linked_catalog_skill_made_private_stops_reaching_the_role() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let admin = fx.user("admin").await;
+    fx.console_principal(admin).await;
+    let channel = format!("C{}", fx.unique[..10].to_uppercase());
+    let principal = fx
+        .slack_principal("channel", "slack_channel", "", Some(&channel), admin)
+        .await;
+    let role = fx.role(admin, json!({ "name": "Catalog" })).await;
+    let skill = fx.skill("catalog", admin, "shared", "Shared steps.").await;
+    let name = sqlx::query_scalar::<_, String>("SELECT name FROM skills WHERE id = $1")
+        .bind(Skill::decode_oid(&skill).unwrap())
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    link_role_skill(&fx.pool, role, &skill, admin)
+        .await
+        .unwrap();
+    add_role_binding(
+        &fx.pool,
+        role,
+        &binding(json!({ "slack_channel_id": channel })),
+        admin,
+    )
+    .await
+    .unwrap();
+
+    let reaches = |listed: &[String]| listed.contains(&name);
+    let session = |pool: PgPool| async move {
+        let profile = session_role_profile(&pool, &Principal::oid(principal))
+            .await
+            .unwrap();
+        let prompt = prompt_skills(&pool, principal).await.unwrap();
+        let sandbox = list_sandbox_skills(&pool, None, Some(principal), None)
+            .await
+            .unwrap();
+        (
+            profile
+                .skills
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>(),
+            prompt
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>(),
+            sandbox
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (profile, prompt, sandbox) = session(fx.pool.clone()).await;
+    assert!(reaches(&profile) && reaches(&prompt) && reaches(&sandbox));
+    assert!(
+        role_linked_skill(&fx.pool, principal, &name)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Its owner makes it private: the link stays, but the role no longer
+    // gives the skill to sessions.
+    sqlx::query("UPDATE skills SET visibility = 'private' WHERE name = $1")
+        .bind(&name)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let (profile, prompt, sandbox) = session(fx.pool.clone()).await;
+    assert!(!reaches(&profile) && !reaches(&prompt) && !reaches(&sandbox));
+    assert!(
+        role_linked_skill(&fx.pool, principal, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

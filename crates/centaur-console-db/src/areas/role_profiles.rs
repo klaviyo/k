@@ -1371,6 +1371,7 @@ pub async fn session_role_profile(
          FROM role_skills rs JOIN skills ON skills.id = rs.skill_id \
          JOIN effective_principal_roles epr ON epr.role_id = rs.role_id \
          WHERE skills.archived_at IS NULL AND epr.principal_id = $1 \
+           AND (skills.visibility = 'shared' OR skills.role_id = rs.role_id) \
          ORDER BY skills.name ASC, skills.id ASC",
     )
     .bind(principal_id)

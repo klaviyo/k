@@ -201,7 +201,7 @@ END;
 $$;
 
 CREATE TRIGGER trg_roles_assign_by_default_update
-AFTER UPDATE OF assign_by_default ON public.roles
+AFTER UPDATE ON public.roles
 REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
 FOR EACH STATEMENT
 EXECUTE FUNCTION public.trg_roles_assign_by_default_update();

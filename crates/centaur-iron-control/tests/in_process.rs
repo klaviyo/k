@@ -471,7 +471,7 @@ async fn unknown_console_requester_is_an_error_not_an_omitted_requester() {
 }
 
 #[tokio::test]
-async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
+async fn channel_requester_upsert_keeps_existing_labels_and_requires_verified_claim_for_email() {
     let Some(pool) = test_pool().await else {
         return;
     };
@@ -491,6 +491,8 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
         .await
         .expect("create the requester principal");
 
+    // Untyped raw metadata (e.g. in-process workflow or replayed execution)
+    // must NOT set slack_email without a VerifiedSlackClaim.
     let requester = registrar
         .register_requester(
             &format!("slack:{team}:{channel}:1773364194.179929"),
@@ -498,16 +500,166 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
                 "slack_user_id": user,
                 "slack_team_id": team,
                 "slack_home_team_id": team,
-                "slack_user_email": " ada@example.com "
+                "slack_user_email": "ada@example.com"
             })),
         )
         .await
-        .expect("register requester")
+        .expect("register requester without claim")
+        .expect("home-team channel requester resolves");
+    assert_eq!(requester.id, existing.id);
+    let (_, email, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+    assert_eq!(email, None, "raw metadata must not populate slack_email");
+    assert_eq!(labels["team"], "finance");
+    assert_eq!(labels["managed-by"], "centaur");
+
+    // Passing a typed VerifiedSlackClaim sets slack_email and preserves labels.
+    let claim =
+        centaur_iron_control::VerifiedSlackClaim::new(&user, &team, " ada@example.com ").unwrap();
+    let resolved = registrar
+        .resolve_requester_with_claim(
+            &format!("slack:{team}:{channel}:1773364194.179929"),
+            Some(&json!({
+                "slack_user_id": user,
+                "slack_team_id": team,
+                "slack_home_team_id": team,
+            })),
+            true,
+            Some(&claim),
+        )
+        .await
+        .expect("register requester with claim")
         .expect("home-team channel requester resolves");
 
-    assert_eq!(requester.id, existing.id);
+    assert_eq!(resolved.principal.id, existing.id);
     let (_, email, labels) = principal_row(&pool, &foreign_id).await.unwrap();
     assert_eq!(email.as_deref(), Some("ada@example.com"));
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");
+}
+
+#[tokio::test]
+async fn preapproved_slack_dm_links_console_user_and_reconciles_with_verified_claim() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, client, [team, user, channel]) = registrar(&pool).await;
+    let dm = format!("D{}", &user[1..]);
+    let foreign_id = format!("slack-user-{}-{}", team.to_lowercase(), user.to_lowercase());
+    let email = format!("preapproved-{}@example.com", unique());
+
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+         (team_id, channel_id, bot_user_id, name, private, archived, active, created_at, updated_at) \
+         VALUES ($1, $2, 'UBOT00001', 'general', false, false, true, now(), now()) \
+         ON CONFLICT (team_id, channel_id) DO NOTHING",
+    )
+    .bind(&team)
+    .bind(&channel)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let console_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, name, admin, status, created_at, updated_at) \
+         VALUES ($1, 'Preapproved User', false, 'active', now(), now()) RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'okta', $2, $3, true, now(), now())",
+    )
+    .bind(console_user_id)
+    .bind(format!("okta-sub-{}", unique()))
+    .bind(&email)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app_id: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps \
+         (slug, provider, client_id, allowed_scopes, provider_config, enabled, always_available, shared, owner_only, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'custom', 'cid', '[]'::jsonb, '{}'::jsonb, true, true, false, true, '{}'::jsonb, $2, now(), now()) RETURNING id",
+    )
+    .bind(format!("preapproved-oo-{}", unique()))
+    .bind(console_user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let cred_id: i64 = sqlx::query_scalar(
+        "INSERT INTO broker_credentials \
+         (foreign_id, oauth_app_id, provider_subject, provider_email, access_token, token_endpoint, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'tok', 'https://auth.example.test/token', '{}'::jsonb, $5, now(), now()) RETURNING id",
+    )
+    .bind(format!("bcr-pre-{}", unique()))
+    .bind(app_id)
+    .bind(format!("owner-{console_user_id}"))
+    .bind(&email)
+    .bind(console_user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let secret_id: i64 = sqlx::query_scalar(
+        "INSERT INTO static_secrets \
+         (foreign_id, name, broker_credential_id, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Owner Only Preapproved', $2, '{}'::jsonb, $3, now(), now()) RETURNING id",
+    )
+    .bind(format!("ssr-pre-{}", unique()))
+    .bind(cred_id)
+    .bind(console_user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let existing = client
+        .upsert_principal(&PrincipalInput {
+            foreign_id: foreign_id.clone(),
+            name: "Operator Named DM".to_owned(),
+            labels: BTreeMap::from([("owner".to_owned(), "ops".to_owned())]),
+            kind: Some("slack_dm".to_owned()),
+            slack_user_id: Some(user.clone()),
+            slack_channel_id: None,
+            slack_team_id: Some(team.clone()),
+            slack_email: None,
+        })
+        .await
+        .expect("create preapproved DM principal");
+
+    // Preapproved-only (`create_if_missing = false`) with VerifiedSlackClaim
+    // still links console_user_id, reconciles the owner_only grant, reports
+    // grants_added = true, and keeps operator-managed name/labels intact.
+    let claim = centaur_iron_control::VerifiedSlackClaim::new(&user, &team, &email).unwrap();
+    let resolved = registrar
+        .resolve_session_with_claim(
+            &format!("slack:{team}:{dm}:1773364194.179929"),
+            Some(&json!({ "slack_user_id": user, "slack_team_id": team })),
+            false,
+            Some(&claim),
+        )
+        .await
+        .expect("resolve preapproved DM session with claim");
+    assert_eq!(resolved.principal.id, existing.id);
+    assert_eq!(resolved.principal.name, "Operator Named DM");
+    assert!(resolved.grants_added);
+
+    let linked_user: Option<i64> =
+        sqlx::query_scalar("SELECT console_user_id FROM principals WHERE foreign_id = $1")
+            .bind(&foreign_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(linked_user, Some(console_user_id));
+
+    let grant_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM grants g JOIN principals p ON p.id = g.principal_id \
+         WHERE p.foreign_id = $1 AND g.static_secret_id = $2)",
+    )
+    .bind(&foreign_id)
+    .bind(secret_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(grant_exists);
 }

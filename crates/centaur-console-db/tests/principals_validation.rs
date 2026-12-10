@@ -10,9 +10,12 @@
 //! non-hash `labels`, and the changed-field conditions stay in the write path.
 
 use centaur_console_db::{
+    VerifiedSlackClaim,
     areas::principals::{
-        Grantee, PermissionWrite, PrincipalError, PrincipalWrite, RoleWrite, create_principal,
-        create_role, replace_slack_channel_permissions, upsert_principal, upsert_role,
+        Grantee, PermissionWrite, PrincipalError, PrincipalPersistOptions, PrincipalWrite,
+        RoleWrite, create_principal, create_role, link_existing_slack_dm_principal,
+        link_existing_slack_dm_principal_with_domains, replace_slack_channel_permissions,
+        upsert_principal, upsert_principal_with_claim, upsert_principal_with_options, upsert_role,
     },
     model::{ConsoleModel, Principal as PrincipalModel, Role as RoleModel},
 };
@@ -50,6 +53,152 @@ impl Fixture {
 
     fn name(&self, suffix: &str) -> String {
         format!("validation-{}-{suffix}", self.unique)
+    }
+
+    async fn seed_home_team(&self, team_id: &str) {
+        sqlx::query(
+            "INSERT INTO slack_bot_channels \
+             (team_id, channel_id, bot_user_id, name, private, archived, active, created_at, updated_at) \
+             VALUES ($1, $2, 'UBOT00001', 'general', false, false, true, now(), now()) \
+             ON CONFLICT (team_id, channel_id) DO NOTHING",
+        )
+        .bind(team_id)
+        .bind(format!("C{}", self.unique[..10].to_uppercase()))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_user(&self, email: &str, status: &str, password_digest: Option<&str>) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO users (email, name, admin, status, password_digest, created_at, updated_at) \
+             VALUES ($1, 'Test User', false, $2, $3, now(), now()) RETURNING id",
+        )
+        .bind(email)
+        .bind(status)
+        .bind(password_digest)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn insert_identity(
+        &self,
+        user_id: i64,
+        provider: &str,
+        subject: &str,
+        email: &str,
+        email_verified: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, now(), now())",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(subject)
+        .bind(email)
+        .bind(email_verified)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn cleanup_users_and_teams(&self, extra_user_ids: &[i64], team_ids: &[&str]) {
+        for &uid in extra_user_ids {
+            sqlx::query(
+                "DELETE FROM grants WHERE principal_id IN (SELECT id FROM principals WHERE console_user_id = $1 OR created_by_id = $1)",
+            )
+            .bind(uid)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "DELETE FROM secret_sources WHERE broker_credential_id IN (SELECT id FROM broker_credentials WHERE created_by_id = $1)",
+            )
+            .bind(uid)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "DELETE FROM static_secrets WHERE broker_credential_id IN (SELECT id FROM broker_credentials WHERE created_by_id = $1)",
+            )
+            .bind(uid)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            sqlx::query("DELETE FROM broker_credentials WHERE created_by_id = $1")
+                .bind(uid)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM oauth_apps WHERE created_by_id = $1")
+                .bind(uid)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE principals SET console_user_id = NULL WHERE console_user_id = $1")
+                .bind(uid)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+                .bind(uid)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "DELETE FROM grants WHERE principal_id IN (SELECT id FROM principals WHERE created_by_id = $1)",
+        )
+        .bind(self.user_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+            .bind(self.user_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM secret_sources WHERE broker_credential_id IN (SELECT id FROM broker_credentials WHERE created_by_id = $1)",
+        )
+        .bind(self.user_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM static_secrets WHERE broker_credential_id IN (SELECT id FROM broker_credentials WHERE created_by_id = $1)",
+        )
+        .bind(self.user_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM broker_credentials WHERE created_by_id = $1")
+            .bind(self.user_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM oauth_apps WHERE created_by_id = $1")
+            .bind(self.user_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        self.cleanup().await;
+        for &uid in extra_user_ids {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(uid)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+        for team_id in team_ids {
+            sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+                .bind(team_id)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
     }
 
     async fn cleanup(&self) {
@@ -246,16 +395,31 @@ async fn an_update_only_revalidates_the_fields_it_changes() {
 }
 
 /// Linking a console user by Slack email runs only when the upsert body carries
-/// `slack_email`: a `slack_dm` principal is linked when that explicit email
-/// matches a Console user, an explicit non-matching email clears the link, and
-/// an omitted (or blank) email leaves the stored link alone.
+/// `slack_email`, targets a home-workspace `slack_dm` principal, and matches a
+/// unique active Console user with a verified SSO identity. An unmatched or
+/// absent email never flaps an existing link to `NULL`, and a conflicting email
+/// never silently reassigns an existing link (explicit `console_user_id` admin
+/// updates still control it).
 #[tokio::test]
 async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
+    let team_id = format!("T{}", fixture.unique[..10].to_uppercase());
+    let user_slack_id = format!("U{}", fixture.unique[..10].to_uppercase());
+    fixture.seed_home_team(&team_id).await;
+
     let admin_email = format!("validation-{}@example.com", fixture.unique);
     let unmatched_email = format!("unmatched-{}@example.com", fixture.unique);
+    fixture
+        .insert_identity(
+            fixture.user_id,
+            "okta",
+            &format!("okta-sub-{}", fixture.unique),
+            &admin_email,
+            true,
+        )
+        .await;
     let foreign_id = fixture.name("dm-link");
 
     let (view, was_new) = upsert_principal(
@@ -263,6 +427,8 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
         &foreign_id,
         &PrincipalWrite {
             kind: Some(Some("slack_dm".to_owned())),
+            slack_user_id: Some(Some(user_slack_id.clone())),
+            slack_team_id: Some(Some(team_id.clone())),
             slack_email: Some(Some(admin_email.clone())),
             ..PrincipalWrite::default()
         },
@@ -287,7 +453,7 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .unwrap();
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
-    // A supplied email with no matching Console user clears the previous link.
+    // A supplied unmatched email does not flap an existing link to NULL.
     let (view, _) = upsert_principal(
         &fixture.pool,
         &foreign_id,
@@ -299,23 +465,9 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, None);
-
-    // A supplied matching email links again.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(admin_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
-    // An explicit null (or blank) email is blank, so it keeps the link.
+    // An explicit null (or blank) email keeps the link too.
     let (view, _) = upsert_principal(
         &fixture.pool,
         &foreign_id,
@@ -329,8 +481,8 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .unwrap();
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
-    // A direct console_user_id still sets and clears the link when no email is
-    // supplied; the email lookup never runs in that case.
+    // A direct console_user_id still sets and clears the link when explicitly
+    // supplied (even if slack_email is also present).
     let (view, _) = upsert_principal(
         &fixture.pool,
         &foreign_id,
@@ -362,6 +514,8 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
         &fixture.name("channel-link"),
         &PrincipalWrite {
             kind: Some(Some("slack_channel".to_owned())),
+            slack_user_id: Some(Some(user_slack_id)),
+            slack_team_id: Some(Some(team_id.clone())),
             slack_email: Some(Some(admin_email)),
             ..PrincipalWrite::default()
         },
@@ -372,7 +526,323 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     assert!(was_new);
     assert_eq!(view.row.console_user_id, None);
 
-    fixture.cleanup().await;
+    fixture.cleanup_users_and_teams(&[], &[&team_id]).await;
+}
+
+/// Hardened Option A linking gates: only unique active users with a verified
+/// SSO identity in the home Slack workspace and allowed domain link; conflicts
+/// never silently reassign; owner-only and non-work-email personal OAuth apps
+/// reconcile direct grants even when no principal column changed.
+#[tokio::test]
+async fn hardened_slack_dm_linking_gates_and_reconciliation() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let home_team = format!("T{}", fixture.unique[..10].to_uppercase());
+    let foreign_team = format!("T9{}", fixture.unique[..9].to_uppercase());
+    fixture.seed_home_team(&home_team).await;
+
+    let okta_email = format!("okta-{}@corp.example", fixture.unique);
+    let google_email = format!("google-{}@corp.example", fixture.unique);
+    let password_email = format!("pw-{}@corp.example", fixture.unique);
+    let unverified_email = format!("unv-{}@corp.example", fixture.unique);
+    let pending_email = format!("pending-{}@corp.example", fixture.unique);
+    let disabled_email = format!("disabled-{}@corp.example", fixture.unique);
+    let wrong_domain_email = format!("other-{}@outside.example", fixture.unique);
+
+    let okta_user = fixture.insert_user(&okta_email, "active", None).await;
+    fixture
+        .insert_identity(
+            okta_user,
+            "okta",
+            &format!("okta-1-{}", fixture.unique),
+            &okta_email,
+            true,
+        )
+        .await;
+    let google_user = fixture.insert_user(&google_email, "active", None).await;
+    fixture
+        .insert_identity(
+            google_user,
+            "google",
+            &format!("goog-1-{}", fixture.unique),
+            &google_email,
+            true,
+        )
+        .await;
+    let password_user = fixture
+        .insert_user(&password_email, "active", Some("$2b$12$dummyhash"))
+        .await;
+    let unverified_user = fixture.insert_user(&unverified_email, "active", None).await;
+    fixture
+        .insert_identity(
+            unverified_user,
+            "okta",
+            &format!("okta-unv-{}", fixture.unique),
+            &unverified_email,
+            false,
+        )
+        .await;
+    let pending_user = fixture.insert_user(&pending_email, "pending", None).await;
+    fixture
+        .insert_identity(
+            pending_user,
+            "okta",
+            &format!("okta-pnd-{}", fixture.unique),
+            &pending_email,
+            true,
+        )
+        .await;
+    let disabled_user = fixture.insert_user(&disabled_email, "disabled", None).await;
+    fixture
+        .insert_identity(
+            disabled_user,
+            "okta",
+            &format!("okta-dis-{}", fixture.unique),
+            &disabled_email,
+            true,
+        )
+        .await;
+    let wrong_domain_user = fixture
+        .insert_user(&wrong_domain_email, "active", None)
+        .await;
+    fixture
+        .insert_identity(
+            wrong_domain_user,
+            "okta",
+            &format!("okta-dom-{}", fixture.unique),
+            &wrong_domain_email,
+            true,
+        )
+        .await;
+
+    let extra_users = [
+        okta_user,
+        google_user,
+        password_user,
+        unverified_user,
+        pending_user,
+        disabled_user,
+        wrong_domain_user,
+    ];
+    let allowed_domains = vec!["corp.example".to_owned()];
+
+    // 1. Disallowed users / foreign team / wrong domain must NOT link.
+    for (idx, (team, email)) in [
+        (home_team.as_str(), password_email.as_str()),
+        (home_team.as_str(), unverified_email.as_str()),
+        (home_team.as_str(), pending_email.as_str()),
+        (home_team.as_str(), disabled_email.as_str()),
+        (home_team.as_str(), wrong_domain_email.as_str()),
+        (foreign_team.as_str(), okta_email.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slack_uid = format!("U{idx}{}", fixture.unique[..9].to_uppercase());
+        let outcome = upsert_principal_with_options(
+            &fixture.pool,
+            &fixture.name(&format!("reject-{idx}")),
+            &PrincipalWrite {
+                kind: Some(Some("slack_dm".to_owned())),
+                slack_user_id: Some(Some(slack_uid)),
+                slack_team_id: Some(Some(team.to_owned())),
+                slack_email: Some(Some(email.to_owned())),
+                ..PrincipalWrite::default()
+            },
+            fixture.user_id,
+            &PrincipalPersistOptions {
+                force_reconcile: true,
+                allowed_sso_domains: Some(&allowed_domains),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.view.row.console_user_id, None,
+            "case {idx} ({team}, {email}) must not auto-link"
+        );
+    }
+
+    // 2. Active Google SSO user links on home workspace.
+    let google_slack_uid = format!("UG{}", fixture.unique[..9].to_uppercase());
+    let google_outcome = upsert_principal_with_options(
+        &fixture.pool,
+        &fixture.name("google-dm"),
+        &PrincipalWrite {
+            kind: Some(Some("slack_dm".to_owned())),
+            slack_user_id: Some(Some(google_slack_uid)),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_email: Some(Some(google_email.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+        &PrincipalPersistOptions {
+            force_reconcile: true,
+            allowed_sso_domains: Some(&allowed_domains),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(google_outcome.view.row.console_user_id, Some(google_user));
+
+    // 3. Active Okta SSO user with an owner_only custom OAuth app + non-work-email
+    //    personal GitHub OAuth credentials reconciles both direct grants.
+    let owner_only_app_id: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps \
+         (slug, provider, client_id, allowed_scopes, provider_config, enabled, always_available, shared, owner_only, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'custom', 'cid', '[]'::jsonb, '{}'::jsonb, true, true, false, true, '{}'::jsonb, $2, now(), now()) RETURNING id",
+    )
+    .bind(format!("owner-only-{}", fixture.unique))
+    .bind(fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let owner_only_cred_id: i64 = sqlx::query_scalar(
+        "INSERT INTO broker_credentials \
+         (foreign_id, oauth_app_id, provider_subject, provider_email, access_token, token_endpoint, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'tok', 'https://auth.example.test/token', '{}'::jsonb, $5, now(), now()) RETURNING id",
+    )
+    .bind(format!("bcr-oo-{}", fixture.unique))
+    .bind(owner_only_app_id)
+    .bind(format!("owner-{okta_user}"))
+    .bind(&okta_email)
+    .bind(okta_user)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let owner_only_secret_id: i64 = sqlx::query_scalar(
+        "INSERT INTO static_secrets \
+         (foreign_id, name, broker_credential_id, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Owner Only Token', $2, '{}'::jsonb, $3, now(), now()) RETURNING id",
+    )
+    .bind(format!("ssr-oo-{}", fixture.unique))
+    .bind(owner_only_cred_id)
+    .bind(okta_user)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let github_app_id: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps \
+         (slug, provider, client_id, allowed_scopes, provider_config, enabled, always_available, shared, owner_only, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'github', 'cid', '[]'::jsonb, '{}'::jsonb, true, true, false, false, '{}'::jsonb, $2, now(), now()) RETURNING id",
+    )
+    .bind(format!("github-{}", fixture.unique))
+    .bind(fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let github_cred_id: i64 = sqlx::query_scalar(
+        "INSERT INTO broker_credentials \
+         (foreign_id, oauth_app_id, provider_subject, provider_email, access_token, token_endpoint, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, 'gh-123', 'personal-handle@personal.example', 'tok', 'https://github.com/login/oauth/access_token', '{}'::jsonb, $3, now(), now()) RETURNING id",
+    )
+    .bind(format!("bcr-gh-{}", fixture.unique))
+    .bind(github_app_id)
+    .bind(okta_user)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let github_secret_id: i64 = sqlx::query_scalar(
+        "INSERT INTO static_secrets \
+         (foreign_id, name, broker_credential_id, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'GitHub Token', $2, '{}'::jsonb, $3, now(), now()) RETURNING id",
+    )
+    .bind(format!("ssr-gh-{}", fixture.unique))
+    .bind(github_cred_id)
+    .bind(okta_user)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let okta_slack_uid = format!("UO{}", fixture.unique[..9].to_uppercase());
+    let okta_fid = fixture.name("okta-dm");
+    let claim = VerifiedSlackClaim::new(&okta_slack_uid, &home_team, &okta_email).unwrap();
+    let outcome = upsert_principal_with_claim(
+        &fixture.pool,
+        &okta_fid,
+        &PrincipalWrite {
+            kind: Some(Some("slack_dm".to_owned())),
+            slack_user_id: Some(Some(okta_slack_uid.clone())),
+            slack_team_id: Some(Some(home_team.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+        Some(&claim),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.view.row.console_user_id, Some(okta_user));
+    assert!(
+        outcome.grants_added,
+        "first link must reconcile owner_only + personal GitHub grants"
+    );
+
+    let granted_secrets: Vec<i64> = sqlx::query_scalar(
+        "SELECT static_secret_id FROM grants WHERE principal_id = $1 ORDER BY static_secret_id",
+    )
+    .bind(outcome.view.row.id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        granted_secrets,
+        vec![owner_only_secret_id, github_secret_id]
+    );
+
+    // 4. Subsequent identical upsert with claim reports grants_added = false.
+    let second = upsert_principal_with_claim(
+        &fixture.pool,
+        &okta_fid,
+        &PrincipalWrite {
+            kind: Some(Some("slack_dm".to_owned())),
+            slack_user_id: Some(Some(okta_slack_uid.clone())),
+            slack_team_id: Some(Some(home_team.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+        Some(&claim),
+    )
+    .await
+    .unwrap();
+    assert!(!second.grants_added);
+
+    // 5. Even when no principal field changes (`any_field_changed() == false`),
+    //    a verified claim still runs reconciliation (e.g. if a grant was missing).
+    sqlx::query("DELETE FROM grants WHERE principal_id = $1 AND static_secret_id = $2")
+        .bind(outcome.view.row.id)
+        .bind(owner_only_secret_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (relinked, grants_added) = link_existing_slack_dm_principal_with_domains(
+        &fixture.pool,
+        &okta_fid,
+        &claim,
+        Some(&allowed_domains),
+    )
+    .await
+    .unwrap();
+    assert_eq!(relinked.row.console_user_id, Some(okta_user));
+    assert!(
+        grants_added,
+        "verified claim must not be skipped behind any_field_changed() early return"
+    );
+
+    // 6. Conflict protection: a claim carrying another active SSO user's email
+    //    must NOT silently reassign console_user_id.
+    let conflicting_claim =
+        VerifiedSlackClaim::new(&okta_slack_uid, &home_team, &google_email).unwrap();
+    let (after_conflict, _) =
+        link_existing_slack_dm_principal(&fixture.pool, &okta_fid, &conflicting_claim)
+            .await
+            .unwrap();
+    assert_eq!(after_conflict.row.console_user_id, Some(okta_user));
+
+    fixture
+        .cleanup_users_and_teams(&extra_users, &[&home_team])
+        .await;
 }
 
 #[tokio::test]

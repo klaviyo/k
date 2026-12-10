@@ -16,9 +16,11 @@ use centaur_console_db::areas::admin::{
 };
 use centaur_console_db::areas::principals::{
     GrantWrite, Grantee as DbGrantee, PermissionWrite, PrincipalError, PrincipalRow,
-    PrincipalWrite, RoleWrite, assign_role as db_assign_role, create_grant as db_create_grant,
-    grant_payload, list_grants, upsert_principal as db_upsert_principal,
-    upsert_role as db_upsert_role,
+    PrincipalWrite, RoleWrite, VerifiedSlackClaim, assign_role as db_assign_role,
+    create_grant as db_create_grant, grant_payload,
+    link_existing_slack_dm_principal as db_link_existing_slack_dm_principal, list_grants,
+    upsert_principal as db_upsert_principal,
+    upsert_principal_with_claim as db_upsert_principal_with_claim, upsert_role as db_upsert_role,
     upsert_slack_channel_permission as db_upsert_slack_channel_permission,
 };
 use centaur_console_db::areas::secrets::{
@@ -36,8 +38,8 @@ use crate::error::{IronControlError, Result};
 use crate::models::{
     AwsAuthSecretInput, EffectiveConfig, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant,
     GrantSecret, Grantee, HmacSecretInput, IdentityInput, OAuthTokenSecretInput, PgDsnSecretInput,
-    Principal, PrincipalInput, Proxy, Role, SecretRecord, SlackChannelPermissionInput,
-    StaticSecretInput,
+    Principal, PrincipalInput, Proxy, ResolvedPrincipal, Role, SecretRecord,
+    SlackChannelPermissionInput, StaticSecretInput,
 };
 use crate::registry::RoleSecretWriter;
 
@@ -76,6 +78,46 @@ impl IronControlClient {
             .await
             .map_err(|error| principal_error("upsert principal", error))?;
         principal_from_row(view.row)
+    }
+
+    /// Upsert a principal by ``foreign_id``, applying an optional typed
+    /// [`VerifiedSlackClaim`] for `slack_dm` Console-user linking and forced
+    /// credential reconciliation.
+    pub async fn upsert_principal_with_claim(
+        &self,
+        input: &PrincipalInput,
+        claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<ResolvedPrincipal> {
+        let operator = self.operator_id().await?;
+        let write = principal_write(input);
+        let outcome =
+            db_upsert_principal_with_claim(&self.pool, &input.foreign_id, &write, operator, claim)
+                .await
+                .map_err(|error| principal_error("upsert principal", error))?;
+        Ok(ResolvedPrincipal {
+            principal: principal_from_row(outcome.view.row)?,
+            grants_added: outcome.grants_added,
+        })
+    }
+
+    /// Link and reconcile an existing `slack_dm` principal from a typed
+    /// [`VerifiedSlackClaim`] without creating a principal or modifying
+    /// unrelated fields.
+    pub async fn link_existing_slack_dm_principal(
+        &self,
+        ident: &str,
+        claim: &VerifiedSlackClaim,
+    ) -> Result<ResolvedPrincipal> {
+        let (view, grants_added) = db_link_existing_slack_dm_principal(&self.pool, ident, claim)
+            .await
+            .map_err(|error| match error {
+                PrincipalError::NotFound(_) => not_found("principal", ident),
+                other => principal_error("link slack dm principal", other),
+            })?;
+        Ok(ResolvedPrincipal {
+            principal: principal_from_row(view.row)?,
+            grants_added,
+        })
     }
 
     /// Upsert a role by ``foreign_id``.

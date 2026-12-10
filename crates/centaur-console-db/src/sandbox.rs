@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::{Result, decode_oid};
 
@@ -32,13 +32,31 @@ pub async fn find_console_proxy(pool: &PgPool, oid: &str) -> Result<Option<Conso
 }
 
 /// Whether `team_id` belongs to a workspace the Slack bot itself is in. Used
-/// to keep the console API's sandbox-delegated authority inside the bot's home
-/// workspace.
+/// to keep the console API's sandbox-delegated authority and `slack_dm`
+/// Console-user links inside the bot's home workspace.
 pub async fn slack_bot_home_team(pool: &PgPool, team_id: &str) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)")
-            .bind(team_id)
-            .fetch_one(pool)
-            .await?,
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE lower(btrim(team_id)) = lower($1))",
     )
+    .bind(team_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Transaction-scoped variant of [`slack_bot_home_team`].
+pub async fn slack_bot_home_team_conn(conn: &mut PgConnection, team_id: &str) -> Result<bool> {
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE lower(btrim(team_id)) = lower($1))",
+    )
+    .bind(team_id)
+    .fetch_one(&mut *conn)
+    .await?)
 }

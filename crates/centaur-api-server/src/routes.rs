@@ -22,7 +22,7 @@ use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{ChatDestination, ThreadKey};
 use centaur_session_runtime::{
     ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SandboxRuntime,
-    SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
+    SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError, VerifiedSlackClaim,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -651,12 +651,13 @@ async fn create_or_get_session(
             let attached = client.principals(&state.console_db()?).await?;
             let principal =
                 select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
+            let sanitized = sanitize_session_metadata(&caller, request.metadata);
             runtime
                 .create_or_get_session_with_principal(
                     &thread_key,
                     harness,
                     request.persona_id.as_deref(),
-                    Some(api_client_metadata(client.client_id(), request.metadata)),
+                    Some(api_client_metadata(client.client_id(), sanitized)),
                     on_harness_conflict,
                     Some(&principal),
                 )
@@ -667,28 +668,91 @@ async fn create_or_get_session(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None => match target
-            .admit(&state, &caller, &thread_key, request.metadata.as_ref())
-            .await?
-        {
-            Some(admitted) => {
-                if *harness.harness() != centaur_session_core::HarnessType::Nanocode {
-                    return Err(ApiError::BadRequest(
-                        "named Slack bots only support the nanocode harness".to_owned(),
-                    ));
-                }
-                bot_model = admitted.bot.model.clone();
-                if thread_key.is_slack_dm() {
-                    // Preserve the existing principal binding on pre-existing
-                    // named-bot DM sessions (for example, threads created
-                    // before user-DM binding or before a preapproval change) so
-                    // follow-up turns never hit PrincipalConflict.
-                    let existing_principal = match runtime.session(&thread_key).await {
-                        Ok(session) => session.iron_control_principal,
-                        Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
-                        Err(error) => return Err(error.into()),
-                    };
-                    if let Some(bound) = existing_principal.as_deref() {
+        None => {
+            let metadata = sanitize_session_metadata(&caller, request.metadata);
+            let slack_claim = verified_slack_claim(&caller, metadata.as_ref());
+            match target
+                .admit(&state, &caller, &thread_key, metadata.as_ref())
+                .await?
+            {
+                Some(admitted) => {
+                    if *harness.harness() != centaur_session_core::HarnessType::Nanocode {
+                        return Err(ApiError::BadRequest(
+                            "named Slack bots only support the nanocode harness".to_owned(),
+                        ));
+                    }
+                    bot_model = admitted.bot.model.clone();
+                    if thread_key.is_slack_dm() {
+                        // Preserve the existing principal binding on pre-existing
+                        // named-bot DM sessions (for example, threads created
+                        // before user-DM binding or before a preapproval change) so
+                        // follow-up turns never hit PrincipalConflict. Still pass
+                        // the verified Slack claim so an already-bound `slack_dm`
+                        // principal links and reconciles its credentials.
+                        let existing_principal = match runtime.session(&thread_key).await {
+                            Ok(session) => session.iron_control_principal,
+                            Err(SessionRuntimeError::Store(SessionStoreError::NotFound {
+                                ..
+                            })) => None,
+                            Err(error) => return Err(error.into()),
+                        };
+                        if let Some(bound) = existing_principal.as_deref() {
+                            runtime
+                                .create_or_get_session_with_principal_and_slack_claim(
+                                    &thread_key,
+                                    HarnessSelection::Explicit(
+                                        centaur_session_core::HarnessType::Nanocode,
+                                    ),
+                                    None,
+                                    metadata,
+                                    on_harness_conflict,
+                                    Some(bound),
+                                    slack_claim,
+                                )
+                                .await?
+                        } else {
+                            // In a new 1:1 DM with a named Slack bot, bind the
+                            // session to the user's `slack_dm` principal so user
+                            // permissions come first and the bot's principal layers
+                            // underneath at turn time. Fall back to the bot's own
+                            // principal when preapproved-only admission rejects an
+                            // unapproved DM principal or when DM identity metadata
+                            // is unavailable (e.g. Slack Connect / unverified team).
+                            match runtime
+                                .create_or_get_admitted_session_with_slack_claim(
+                                    &thread_key,
+                                    HarnessSelection::Explicit(
+                                        centaur_session_core::HarnessType::Nanocode,
+                                    ),
+                                    None,
+                                    metadata.clone(),
+                                    on_harness_conflict,
+                                    slack_claim,
+                                )
+                                .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(SessionRuntimeError::IronControl(
+                                    centaur_iron_control::IronControlError::SessionPrincipalNotPreapproved { .. }
+                                    | centaur_iron_control::IronControlError::PrincipalDerivation(_),
+                                )) => {
+                                    runtime
+                                        .create_or_get_session_with_principal(
+                                            &thread_key,
+                                            HarnessSelection::Explicit(
+                                                centaur_session_core::HarnessType::Nanocode,
+                                            ),
+                                            None,
+                                            metadata,
+                                            on_harness_conflict,
+                                            Some(admitted.principal_foreign_id()),
+                                        )
+                                        .await?
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    } else {
                         runtime
                             .create_or_get_session_with_principal(
                                 &thread_key,
@@ -696,77 +760,27 @@ async fn create_or_get_session(
                                     centaur_session_core::HarnessType::Nanocode,
                                 ),
                                 None,
-                                request.metadata,
+                                metadata,
                                 on_harness_conflict,
-                                Some(bound),
+                                Some(admitted.principal_foreign_id()),
                             )
                             .await?
-                    } else {
-                        // In a new 1:1 DM with a named Slack bot, bind the
-                        // session to the user's `slack_dm` principal so user
-                        // permissions come first and the bot's principal layers
-                        // underneath at turn time. Fall back to the bot's own
-                        // principal when preapproved-only admission rejects an
-                        // unapproved DM principal or when DM identity metadata
-                        // is unavailable (e.g. Slack Connect / unverified team).
-                        match runtime
-                            .create_or_get_admitted_session(
-                                &thread_key,
-                                HarnessSelection::Explicit(
-                                    centaur_session_core::HarnessType::Nanocode,
-                                ),
-                                None,
-                                request.metadata.clone(),
-                                on_harness_conflict,
-                            )
-                            .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(SessionRuntimeError::IronControl(
-                                centaur_iron_control::IronControlError::SessionPrincipalNotPreapproved { .. }
-                                | centaur_iron_control::IronControlError::PrincipalDerivation(_),
-                            )) => {
-                                runtime
-                                    .create_or_get_session_with_principal(
-                                        &thread_key,
-                                        HarnessSelection::Explicit(
-                                            centaur_session_core::HarnessType::Nanocode,
-                                        ),
-                                        None,
-                                        request.metadata,
-                                        on_harness_conflict,
-                                        Some(admitted.principal_foreign_id()),
-                                    )
-                                    .await?
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
                     }
-                } else {
+                }
+                None => {
                     runtime
-                        .create_or_get_session_with_principal(
+                        .create_or_get_admitted_session_with_slack_claim(
                             &thread_key,
-                            HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
-                            None,
-                            request.metadata,
+                            harness,
+                            request.persona_id.as_deref(),
+                            metadata,
                             on_harness_conflict,
-                            Some(admitted.principal_foreign_id()),
+                            slack_claim,
                         )
                         .await?
                 }
             }
-            None => {
-                runtime
-                    .create_or_get_admitted_session(
-                        &thread_key,
-                        harness,
-                        request.persona_id.as_deref(),
-                        request.metadata,
-                        on_harness_conflict,
-                    )
-                    .await?
-            }
-        },
+        }
     };
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
@@ -904,18 +918,26 @@ async fn execute_session(
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    let metadata = match api_client {
+    let (metadata, slack_claim) = match api_client {
         Some(Extension(client)) => {
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
-            Some(api_client_metadata(client.client_id(), request.metadata))
+            let sanitized = sanitize_execute_metadata(&caller, request.metadata);
+            (
+                Some(api_client_metadata(client.client_id(), sanitized)),
+                None,
+            )
         }
-        None => sanitize_execute_metadata(caller.class(), request.metadata),
+        None => {
+            let metadata = sanitize_execute_metadata(&caller, request.metadata);
+            let slack_claim = verified_slack_claim(&caller, metadata.as_ref());
+            (metadata, slack_claim)
+        }
     };
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
     let execution = runtime
-        .enqueue_session_execution(
+        .enqueue_session_execution_with_slack_claim(
             &thread_key,
             ExecuteSessionInput {
                 idempotency_key: request.idempotency_key,
@@ -924,6 +946,7 @@ async fn execute_session(
                 idle_timeout_ms: request.idle_timeout_ms,
                 max_duration_ms: request.max_duration_ms,
             },
+            slack_claim,
         )
         .await?;
     let model = execution
@@ -1012,7 +1035,7 @@ impl<'a> SessionTarget<'a> {
         let Self::SlackBot { .. } = *self else {
             return Ok(());
         };
-        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+        if !caller.is_slackbot_ingress() {
             return Err(ApiError::Forbidden(
                 "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
             ));
@@ -1108,20 +1131,57 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// `requester_principal_foreign_id` is an identity assertion made by the
-/// authenticated Console service, not ordinary caller-controlled metadata.
-/// Strip it from every other caller class before the execution is persisted so
-/// the runtime can safely honor Console requesters on any thread namespace.
-fn sanitize_execute_metadata(
-    caller_class: CallerClass,
+/// Strip Slack-ingress-owned identity assertions (`slack_user_email`,
+/// `slack_home_team_id`) from any caller other than the authenticated
+/// `slackbot` ingress.
+fn sanitize_session_metadata(
+    caller: &AuthenticatedCaller,
     mut metadata: Option<Value>,
 ) -> Option<Value> {
-    if caller_class != CallerClass::Console
+    if !caller.is_slackbot_ingress()
+        && let Some(Value::Object(fields)) = metadata.as_mut()
+    {
+        fields.remove("slack_user_email");
+        fields.remove("slack_home_team_id");
+    }
+    metadata
+}
+
+/// `requester_principal_foreign_id` is an identity assertion made by the
+/// authenticated Console service, and `slack_user_email` / `slack_home_team_id`
+/// are identity assertions made by the authenticated `slackbot` ingress.
+/// Strip each from callers that are not authoritative for it before the
+/// execution is persisted.
+fn sanitize_execute_metadata(
+    caller: &AuthenticatedCaller,
+    mut metadata: Option<Value>,
+) -> Option<Value> {
+    if caller.class() != CallerClass::Console
         && let Some(Value::Object(fields)) = metadata.as_mut()
     {
         fields.remove("requester_principal_foreign_id");
     }
-    metadata
+    sanitize_session_metadata(caller, metadata)
+}
+
+/// Mint a typed [`VerifiedSlackClaim`] exclusively for requests authenticated
+/// as the `slackbot` ingress where the user's Slack team matches the bot's
+/// home workspace.
+fn verified_slack_claim(
+    caller: &AuthenticatedCaller,
+    metadata: Option<&Value>,
+) -> Option<VerifiedSlackClaim> {
+    if !caller.is_slackbot_ingress() {
+        return None;
+    }
+    let slack_user_id = metadata_str(metadata, "slack_user_id")?;
+    let slack_team_id = metadata_str(metadata, "slack_team_id")?;
+    let slack_home_team_id = metadata_str(metadata, "slack_home_team_id")?;
+    if !slack_team_id.eq_ignore_ascii_case(slack_home_team_id) {
+        return None;
+    }
+    let slack_user_email = metadata_str(metadata, "slack_user_email")?;
+    VerifiedSlackClaim::new(slack_user_id, slack_team_id, slack_user_email)
 }
 
 async fn interrupt_session_execution(
@@ -1339,10 +1399,17 @@ mod session_authorization_tests {
     use std::collections::BTreeSet;
 
     use super::{
-        CallerClass, caller_may_start_workflow, principal_subject_owns_session,
-        sanitize_execute_metadata,
+        AuthenticatedCaller, CallerClass, caller_may_start_workflow,
+        principal_subject_owns_session, sanitize_execute_metadata, sanitize_session_metadata,
+        verified_slack_claim,
     };
+    use crate::auth::SLACKBOT_IDENTITY;
+    use centaur_session_runtime::VerifiedSlackClaim;
     use serde_json::json;
+
+    fn test_caller(class: CallerClass, identity: &str) -> AuthenticatedCaller {
+        AuthenticatedCaller::new(class, identity, [], None, None)
+    }
 
     #[test]
     fn declared_workflow_starters_limit_which_callers_may_start_a_run() {
@@ -1390,18 +1457,86 @@ mod session_authorization_tests {
         });
 
         assert_eq!(
-            sanitize_execute_metadata(CallerClass::Console, Some(metadata.clone())),
+            sanitize_execute_metadata(
+                &test_caller(CallerClass::Console, "ada@example.com"),
+                Some(metadata.clone())
+            ),
             Some(metadata.clone())
         );
-        for caller_class in [
-            CallerClass::Admin,
-            CallerClass::Ingress,
-            CallerClass::Principal,
+        for caller in [
+            test_caller(CallerClass::Admin, "api-rs-admin"),
+            test_caller(CallerClass::Ingress, SLACKBOT_IDENTITY),
+            test_caller(CallerClass::Principal, "prx_1"),
+            test_caller(CallerClass::ApiClient, "cli_1"),
         ] {
             assert_eq!(
-                sanitize_execute_metadata(caller_class, Some(metadata.clone())),
+                sanitize_execute_metadata(&caller, Some(metadata.clone())),
                 Some(json!({ "source": "console" }))
             );
+        }
+    }
+
+    #[test]
+    fn only_slackbot_ingress_retains_slack_email_and_mints_verified_claim() {
+        let metadata = json!({
+            "source": "slackbotv2",
+            "slack_user_id": "U01234567",
+            "slack_team_id": "T01234567",
+            "slack_home_team_id": "T01234567",
+            "slack_user_email": "ada@example.com"
+        });
+
+        let slackbot = test_caller(CallerClass::Ingress, SLACKBOT_IDENTITY);
+        assert_eq!(
+            sanitize_session_metadata(&slackbot, Some(metadata.clone())),
+            Some(metadata.clone())
+        );
+        assert_eq!(
+            sanitize_execute_metadata(&slackbot, Some(metadata.clone())),
+            Some(metadata.clone())
+        );
+        assert_eq!(
+            verified_slack_claim(&slackbot, Some(&metadata)),
+            VerifiedSlackClaim::new("U01234567", "T01234567", "ada@example.com")
+        );
+
+        // Foreign team (slack_team_id != slack_home_team_id) never mints a claim.
+        let foreign = json!({
+            "slack_user_id": "U01234567",
+            "slack_team_id": "T99999999",
+            "slack_home_team_id": "T01234567",
+            "slack_user_email": "ada@example.com"
+        });
+        assert_eq!(verified_slack_claim(&slackbot, Some(&foreign)), None);
+
+        // Non-slackbot callers (including other ingresses, admin, console,
+        // principal, and API clients) have slack_user_email & slack_home_team_id
+        // stripped and never mint a VerifiedSlackClaim.
+        for caller in [
+            test_caller(CallerClass::Ingress, "githubbot"),
+            test_caller(CallerClass::Ingress, "linearbot"),
+            test_caller(CallerClass::Admin, "api-rs-admin"),
+            test_caller(CallerClass::Console, "ada@example.com"),
+            test_caller(CallerClass::Principal, "prx_1"),
+            test_caller(CallerClass::ApiClient, "cli_1"),
+        ] {
+            assert_eq!(
+                sanitize_session_metadata(&caller, Some(metadata.clone())),
+                Some(json!({
+                    "source": "slackbotv2",
+                    "slack_user_id": "U01234567",
+                    "slack_team_id": "T01234567",
+                }))
+            );
+            assert_eq!(
+                sanitize_execute_metadata(&caller, Some(metadata.clone())),
+                Some(json!({
+                    "source": "slackbotv2",
+                    "slack_user_id": "U01234567",
+                    "slack_team_id": "T01234567",
+                }))
+            );
+            assert_eq!(verified_slack_claim(&caller, Some(&metadata)), None);
         }
     }
 }

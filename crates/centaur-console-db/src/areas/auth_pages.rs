@@ -699,7 +699,7 @@ async fn provision_principal_in_tx(
         seed_user_mcp_role(&mut *tx, user.id, principal_id).await?;
     }
     // `Principal`'s after-commit hook reconciles matching OAuth credentials.
-    crate::areas::reconciliation::apply_for_principal(&mut *tx, principal_id).await?;
+    let _ = crate::areas::reconciliation::apply_for_principal(&mut *tx, principal_id).await?;
     Ok(UserPrincipal {
         id: principal_id,
         foreign_id,

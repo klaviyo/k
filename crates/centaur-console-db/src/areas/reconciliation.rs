@@ -16,6 +16,7 @@ use crate::validation::rules::matches;
 
 const USER_KIND: &str = "user";
 const CONSOLE_USER_KIND: &str = "console_user";
+const SLACK_DM_KIND: &str = "slack_dm";
 const SLACK_PROVIDER: &str = "slack";
 const GOOGLE_PROVIDER: &str = "google";
 const GITHUB_PROVIDER: &str = "github";
@@ -257,6 +258,31 @@ async fn owner_slack_identity(
     Ok(Some((subject.to_lowercase(), team_id.to_lowercase())))
 }
 
+/// Whether `principal` is a home-workspace `slack_dm` principal linked to the
+/// active Console user `owner_id`. Mirrors the `slack_dm` owner branch in
+/// `sql/effective_credentials.sql`.
+async fn verified_home_slack_dm_owner(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    owner_id: i64,
+) -> Result<bool> {
+    if principal.kind != SLACK_DM_KIND || principal.console_user_id != Some(owner_id) {
+        return Ok(false);
+    }
+    let Some((_, team_id)) = principal.slack_identity() else {
+        return Ok(false);
+    };
+    let active: Option<bool> =
+        sqlx::query_scalar("SELECT status = 'active' FROM users WHERE id = $1")
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if active != Some(true) {
+        return Ok(false);
+    }
+    crate::slack_bot_home_team_conn(conn, &team_id).await
+}
+
 async fn owner_matches(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -268,6 +294,9 @@ async fn owner_matches(
     let Some(owner_id) = credential.created_by_id else {
         return Ok(false);
     };
+    if verified_home_slack_dm_owner(conn, principal, owner_id).await? {
+        return Ok(true);
+    }
     Ok(owner_slack_identity(conn, owner_id).await?.as_ref() == Some(&identity))
 }
 
@@ -530,24 +559,29 @@ async fn credentials_for_principal(
     Ok(dedupe(matched))
 }
 
-async fn apply_entry(conn: &mut PgConnection, principal: &mut Principal) -> Result<()> {
+async fn apply_entry(conn: &mut PgConnection, principal: &mut Principal) -> Result<usize> {
     if !principal.user_principal() {
-        return Ok(());
+        return Ok(0);
     }
     let credentials = credentials_for_principal(conn, principal).await?;
     if credentials.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut grants_added = 0;
     for credential in &credentials {
-        grant_credential(conn, principal, credential).await?;
+        if grant_credential(conn, principal, credential).await? {
+            grants_added += 1;
+        }
     }
-    sync_provider_labels(conn, principal, &credentials).await
+    sync_provider_labels(conn, principal, &credentials).await?;
+    Ok(grants_added)
 }
 
-/// Grants matching OAuth-flow credentials to a user principal.
-pub async fn apply_for_principal(conn: &mut PgConnection, principal_id: i64) -> Result<()> {
+/// Grants matching OAuth-flow credentials to a user principal, returning the
+/// number of newly inserted grants.
+pub async fn apply_for_principal(conn: &mut PgConnection, principal_id: i64) -> Result<usize> {
     let Some(mut principal) = load_principal(conn, principal_id).await? else {
-        return Ok(());
+        return Ok(0);
     };
     apply_entry(conn, &mut principal).await
 }

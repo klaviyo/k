@@ -35,9 +35,11 @@ pub use request::{
     AssignRole, GrantWrite, PermissionSetWrite, PermissionWrite, PrincipalWrite, RoleWrite,
 };
 pub use write::{
-    assign_role, create_principal, create_role, delete_principal, delete_role,
-    delete_role_with_actor, destroy_slack_channel_permission, principal_roles_payload, remove_role,
-    replace_slack_channel_permissions, upsert_principal, upsert_role,
+    PrincipalPersistOptions, PrincipalUpsertOutcome, assign_role, create_principal, create_role,
+    delete_principal, delete_role, delete_role_with_actor, destroy_slack_channel_permission,
+    link_existing_slack_dm_principal, link_existing_slack_dm_principal_with_domains,
+    principal_roles_payload, remove_role, replace_slack_channel_permissions, upsert_principal,
+    upsert_principal_with_claim, upsert_principal_with_options, upsert_role,
     upsert_slack_channel_permission,
 };
 pub(crate) use write::{
@@ -53,6 +55,66 @@ use time::PrimitiveDateTime;
 use crate::FieldErrors;
 use crate::areas::secrets::SecretKind;
 use crate::model::ConsoleModel;
+
+/// Authoritative Slack user identity evidence minted exclusively at
+/// authenticated `slackbot` HTTP ingress admission.
+///
+/// Intentionally does not implement `Serialize` or `Deserialize` so it can
+/// never be smuggled through raw JSON metadata or replayed from persisted
+/// execution requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSlackClaim {
+    slack_user_id: String,
+    slack_team_id: String,
+    slack_user_email: String,
+}
+
+impl VerifiedSlackClaim {
+    pub fn new(
+        slack_user_id: impl Into<String>,
+        slack_team_id: impl Into<String>,
+        slack_user_email: impl Into<String>,
+    ) -> Option<Self> {
+        let slack_user_id = slack_user_id.into().trim().to_owned();
+        let slack_team_id = slack_team_id.into().trim().to_owned();
+        let slack_user_email = slack_user_email.into().trim().to_owned();
+        if slack_user_id.is_empty() || slack_team_id.is_empty() || slack_user_email.is_empty() {
+            return None;
+        }
+        Some(Self {
+            slack_user_id,
+            slack_team_id,
+            slack_user_email,
+        })
+    }
+
+    pub fn slack_user_id(&self) -> &str {
+        &self.slack_user_id
+    }
+
+    pub fn slack_team_id(&self) -> &str {
+        &self.slack_team_id
+    }
+
+    pub fn slack_user_email(&self) -> &str {
+        &self.slack_user_email
+    }
+
+    pub fn matches_principal(
+        &self,
+        kind: Option<&str>,
+        slack_user_id: Option<&str>,
+        slack_team_id: Option<&str>,
+    ) -> bool {
+        kind == Some("slack_dm")
+            && slack_user_id
+                .map(str::trim)
+                .is_some_and(|u| u.eq_ignore_ascii_case(&self.slack_user_id))
+            && slack_team_id
+                .map(str::trim)
+                .is_some_and(|t| t.eq_ignore_ascii_case(&self.slack_team_id))
+    }
+}
 
 /// A failure in the principals area, carrying the HTTP meaning a route renders.
 #[derive(Debug)]

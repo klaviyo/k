@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::IronControlClient;
+use crate::VerifiedSlackClaim;
 use crate::error::{IronControlError, Result};
-use crate::models::{Principal, PrincipalInput, SlackChannelPermissionInput};
+use crate::models::{Principal, PrincipalInput, ResolvedPrincipal, SlackChannelPermissionInput};
 use crate::principal::{
     PrincipalRef, derive_github_requester_principal, derive_principal_with_slack_team,
     derive_slack_requester_principal, is_direct_message, slack_conversation_id,
@@ -23,7 +24,6 @@ use crate::principal::{
 struct SessionPrincipalMetadata<'a> {
     actor_user_id: Option<&'a str>,
     slack_team_id: Option<&'a str>,
-    slack_user_email: Option<&'a str>,
     conversation_name: Option<&'a str>,
 }
 
@@ -39,7 +39,6 @@ impl<'a> SessionPrincipalMetadata<'a> {
                 .or_else(|| metadata.get("user_id"))
                 .and_then(Value::as_str),
             slack_team_id: metadata.get("slack_team_id").and_then(Value::as_str),
-            slack_user_email: metadata.get("slack_user_email").and_then(Value::as_str),
             conversation_name: metadata
                 .get("slack_conversation_name")
                 .or_else(|| metadata.get("discord_conversation_name"))
@@ -90,6 +89,24 @@ impl SessionRegistrar {
         metadata: Option<&Value>,
         create_if_missing: bool,
     ) -> Result<Principal> {
+        self.resolve_session_with_claim(thread_key, metadata, create_if_missing, None)
+            .await
+            .map(|resolved| resolved.principal)
+    }
+
+    /// Resolve a session principal with an optional typed [`VerifiedSlackClaim`].
+    ///
+    /// Email-based `slack_dm` -> `console_user_id` linking is strictly driven by
+    /// `verified_slack_claim` (never by raw JSON metadata), and still links &
+    /// reconciles an existing `slack_dm` principal under `preapproved_only`
+    /// (`create_if_missing == false`) without creating missing principals.
+    pub async fn resolve_session_with_claim(
+        &self,
+        thread_key: &str,
+        metadata: Option<&Value>,
+        create_if_missing: bool,
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<ResolvedPrincipal> {
         let metadata = SessionPrincipalMetadata::from_session_metadata(metadata);
         let principal = derive_principal_with_slack_team(
             thread_key,
@@ -98,12 +115,26 @@ impl SessionRegistrar {
             metadata.conversation_name,
         )?;
         let mut input = principal.to_principal_input();
-        apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
+        let matching_claim = matching_slack_dm_claim(thread_key, &input, verified_slack_claim);
         let existing = self.merge_existing_labels(&mut input).await?;
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
-        let record = match principal_write(existing, create_if_missing) {
-            PrincipalWrite::UseExisting(record) => record,
-            PrincipalWrite::Upsert => self.client.upsert_principal(&input).await?,
+        let resolved = match principal_write(existing, create_if_missing) {
+            PrincipalWrite::UseExisting(record) => match matching_claim {
+                Some(claim) => {
+                    self.client
+                        .link_existing_slack_dm_principal(&record.id, claim)
+                        .await?
+                }
+                None => ResolvedPrincipal {
+                    principal: record,
+                    grants_added: false,
+                },
+            },
+            PrincipalWrite::Upsert => {
+                self.client
+                    .upsert_principal_with_claim(&input, matching_claim)
+                    .await?
+            }
             PrincipalWrite::Reject => {
                 return Err(IronControlError::SessionPrincipalNotPreapproved {
                     foreign_id: input.foreign_id,
@@ -112,10 +143,10 @@ impl SessionRegistrar {
         };
         if let Some(permission) = slack_permission {
             self.client
-                .upsert_slack_channel_permission(&record.id, &permission)
+                .upsert_slack_channel_permission(&resolved.principal.id, &permission)
                 .await?;
         }
-        Ok(record)
+        Ok(resolved)
     }
 
     /// Bind the principal of the human requesting this turn, resolved from the
@@ -148,29 +179,74 @@ impl SessionRegistrar {
         metadata: Option<&Value>,
         create_if_missing: bool,
     ) -> Result<Option<Principal>> {
+        self.resolve_requester_with_claim(thread_key, metadata, create_if_missing, None)
+            .await
+            .map(|resolved| resolved.map(|entry| entry.principal))
+    }
+
+    /// Resolve the human requesting a turn with an optional typed
+    /// [`VerifiedSlackClaim`].
+    pub async fn resolve_requester_with_claim(
+        &self,
+        thread_key: &str,
+        metadata: Option<&Value>,
+        create_if_missing: bool,
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<Option<ResolvedPrincipal>> {
         let Some(metadata) = metadata else {
             return Ok(None);
         };
         match requester_plan(thread_key, metadata) {
             None => Ok(None),
             // The console owns console-user principals: fetch, never upsert.
-            Some(RequesterPlan::FetchExisting(foreign_id)) => {
-                self.client.get_principal(&foreign_id).await.map(Some)
-            }
+            Some(RequesterPlan::FetchExisting(foreign_id)) => Ok(Some(ResolvedPrincipal {
+                principal: self.client.get_principal(&foreign_id).await?,
+                grants_added: false,
+            })),
             Some(RequesterPlan::UpsertDerived(principal)) => {
                 let mut input = principal.to_principal_input();
-                set_slack_email(
-                    &mut input,
-                    metadata.get("slack_user_email").and_then(Value::as_str),
-                );
+                let matching_claim = verified_slack_claim.filter(|claim| {
+                    claim.matches_principal(
+                        input.kind.as_deref(),
+                        input.slack_user_id.as_deref(),
+                        input.slack_team_id.as_deref(),
+                    )
+                });
                 let existing = self.merge_existing_labels(&mut input).await?;
                 match principal_write(existing, create_if_missing) {
-                    PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
-                    PrincipalWrite::Upsert => Ok(Some(self.client.upsert_principal(&input).await?)),
+                    PrincipalWrite::UseExisting(record) => match matching_claim {
+                        Some(claim) => Ok(Some(
+                            self.client
+                                .link_existing_slack_dm_principal(&record.id, claim)
+                                .await?,
+                        )),
+                        None => Ok(Some(ResolvedPrincipal {
+                            principal: record,
+                            grants_added: false,
+                        })),
+                    },
+                    PrincipalWrite::Upsert => Ok(Some(
+                        self.client
+                            .upsert_principal_with_claim(&input, matching_claim)
+                            .await?,
+                    )),
                     PrincipalWrite::Reject => Ok(None),
                 }
             }
         }
+    }
+
+    /// Link and reconcile an existing `slack_dm` principal from a typed
+    /// [`VerifiedSlackClaim`] without creating a principal or modifying
+    /// unrelated fields.
+    pub async fn link_existing_slack_dm_principal(
+        &self,
+        principal: &str,
+        claim: &VerifiedSlackClaim,
+    ) -> Result<ResolvedPrincipal> {
+        self.client
+            .link_existing_slack_dm_principal(principal, claim)
+            .await
     }
 
     pub async fn get_principal(&self, principal: &str) -> Result<Principal> {
@@ -314,32 +390,22 @@ fn slack_permission_for_thread(
     is_direct_message(Some(conversation_id)).then(|| slack_permission(conversation_id.to_owned()))
 }
 
-fn apply_slack_dm_email(
+fn matching_slack_dm_claim<'a>(
     thread_key: &str,
-    slack_user_email: Option<&str>,
-    input: &mut PrincipalInput,
-) {
-    let Some(conversation_id) = slack_conversation_id(thread_key) else {
-        return;
-    };
-    if is_direct_message(Some(conversation_id)) {
-        set_slack_email(input, slack_user_email);
+    input: &PrincipalInput,
+    claim: Option<&'a VerifiedSlackClaim>,
+) -> Option<&'a VerifiedSlackClaim> {
+    let conversation_id = slack_conversation_id(thread_key)?;
+    if !is_direct_message(Some(conversation_id)) {
+        return None;
     }
-}
-
-/// Stamp ``slack_email`` on a user principal, skipping blank emails. Shared by
-/// the DM session path and the channel requester path so a user carries the
-/// same identity either way.
-fn set_slack_email(input: &mut PrincipalInput, slack_user_email: Option<&str>) {
-    let Some(email) = slack_user_email
-        .map(str::trim)
-        .filter(|email| !email.is_empty())
-    else {
-        return;
-    };
-    if input.slack_user_id.is_some() {
-        input.slack_email = Some(email.to_owned());
-    }
+    claim.filter(|claim| {
+        claim.matches_principal(
+            input.kind.as_deref(),
+            input.slack_user_id.as_deref(),
+            input.slack_team_id.as_deref(),
+        )
+    })
 }
 
 fn slack_permission(channel_id: String) -> SlackChannelPermissionInput {
@@ -409,37 +475,41 @@ mod tests {
     }
 
     #[test]
-    fn session_principal_metadata_carries_slack_user_email() {
-        assert_eq!(
-            SessionPrincipalMetadata::from_session_metadata(Some(&json!({
-                "slack_user_email": "ada@example.com"
-            })))
-            .slack_user_email,
-            Some("ada@example.com")
-        );
-    }
-
-    #[test]
-    fn slack_dm_email_applies_only_to_dm_user_principals() {
-        let mut dm_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
+    fn matching_slack_dm_claim_applies_only_to_matching_dm_principals() {
+        let claim = VerifiedSlackClaim::new("U123", "T123", "ada@example.com").unwrap();
+        let dm_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
             .expect("DM principal should be derivable")
             .to_principal_input();
-        apply_slack_dm_email(
-            "slack:T123:D123:1773364194.179929",
-            Some(" ada@example.com "),
-            &mut dm_input,
+        assert_eq!(
+            matching_slack_dm_claim("slack:T123:D123:1773364194.179929", &dm_input, Some(&claim)),
+            Some(&claim)
         );
-        assert_eq!(dm_input.slack_email.as_deref(), Some("ada@example.com"));
+        assert_eq!(
+            matching_slack_dm_claim("slack:T123:D123:1773364194.179929", &dm_input, None),
+            None
+        );
 
-        let mut channel_input = derive_principal("slack:T123:C123:ts", Some("U123"), None)
+        let wrong_user = VerifiedSlackClaim::new("U999", "T123", "ada@example.com").unwrap();
+        assert_eq!(
+            matching_slack_dm_claim(
+                "slack:T123:D123:1773364194.179929",
+                &dm_input,
+                Some(&wrong_user)
+            ),
+            None
+        );
+
+        let channel_input = derive_principal("slack:T123:C123:ts", Some("U123"), None)
             .expect("channel principal should be derivable")
             .to_principal_input();
-        apply_slack_dm_email(
-            "slack:T123:C123:1773364194.179929",
-            Some("ada@example.com"),
-            &mut channel_input,
+        assert_eq!(
+            matching_slack_dm_claim(
+                "slack:T123:C123:1773364194.179929",
+                &channel_input,
+                Some(&claim)
+            ),
+            None
         );
-        assert_eq!(channel_input.slack_email, None);
     }
 
     #[tokio::test]
@@ -624,27 +694,6 @@ mod tests {
             panic!("expected a Slack requester upsert");
         };
         assert_eq!(principal.foreign_id, "slack-user-t123-u123");
-    }
-
-    #[test]
-    fn slack_email_applies_only_to_user_principals_with_non_blank_email() {
-        let mut user_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
-            .expect("DM principal should be derivable")
-            .to_principal_input();
-        set_slack_email(&mut user_input, Some(" ada@example.com "));
-        assert_eq!(user_input.slack_email.as_deref(), Some("ada@example.com"));
-
-        let mut blank_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
-            .expect("DM principal should be derivable")
-            .to_principal_input();
-        set_slack_email(&mut blank_input, Some("   "));
-        assert_eq!(blank_input.slack_email, None);
-
-        let mut channel_input = derive_principal("slack:T123:C123:ts", None, None)
-            .expect("channel principal should be derivable")
-            .to_principal_input();
-        set_slack_email(&mut channel_input, Some("ada@example.com"));
-        assert_eq!(channel_input.slack_email, None);
     }
 
     #[test]

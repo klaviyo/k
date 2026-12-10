@@ -483,6 +483,14 @@ pub struct Principal {
     pub sandbox_observability_enabled: bool,
 }
 
+/// Outcome of resolving or linking a session/requester principal, including
+/// whether credential reconciliation newly inserted at least one direct grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPrincipal {
+    pub principal: Principal,
+    pub grants_added: bool,
+}
+
 /// Request body for creating/updating one Slack permission row on a principal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SlackChannelPermissionInput {

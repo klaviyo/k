@@ -43,10 +43,11 @@ WITH candidate_grants AS (
 -- An owner-only app's token serves only its owner, through the owner's own
 -- direct grant, whichever principal the turn runs as. The owner is the
 -- requester (or the principal itself when there is none): a Console-user
--- principal of the connecting user, or a Slack principal whose user id and
+-- principal of the connecting user, a home-workspace `slack_dm` principal
+-- linked to the active connecting user, or a Slack principal whose user id and
 -- team match the connecting user's single verified Slack identity. Keep in
--- step with PrincipalCredentialReconciliation#connection_owner? and
--- UserIdentity.unambiguous_slack_identity in Console.
+-- step with `reconciliation::connection_owner_for` and
+-- `reconciliation::owner_slack_identity` in `centaur-console-db`.
 effective_grants AS (
     SELECT g.* FROM candidate_grants g
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
@@ -56,6 +57,19 @@ effective_grants AS (
     WHERE oa.owner_only IS NOT TRUE OR (
         NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
             (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
+            (actor.kind = 'slack_dm'
+                AND actor.console_user_id = bc.created_by_id
+                AND NULLIF(trim(actor.slack_user_id), '') IS NOT NULL
+                AND NULLIF(trim(actor.slack_team_id), '') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM users u
+                    WHERE u.id = bc.created_by_id AND u.status = 'active'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM slack_bot_channels sb
+                    WHERE lower(btrim(sb.team_id)) = lower(btrim(actor.slack_team_id))
+                )
+            ) OR
             (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
                 SELECT 1 FROM user_identities ui
                 WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'

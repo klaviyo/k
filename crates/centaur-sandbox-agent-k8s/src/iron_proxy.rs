@@ -878,6 +878,7 @@ impl AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        force_sync: bool,
     ) -> SandboxResult<()> {
         if self.config.iron_proxy.is_none() {
             return Ok(());
@@ -891,13 +892,20 @@ impl AgentSandboxBackend {
                 .get(id.as_str())
                 .await
                 .map_err(|err| map_kube_error("get sandbox for proxy principal check", err))?;
-            if proxy_binding_matches(
+            match proxy_ensure_action(
                 sandbox.metadata.annotations.as_ref(),
                 principal_id,
                 requester_principal_id,
                 labels,
+                force_sync,
             ) {
-                return Ok(());
+                ProxyEnsureAction::Skip => return Ok(()),
+                ProxyEnsureAction::ForceSync => {
+                    self.wait_for_proxy_principal_applied(id, principal_id)
+                        .await;
+                    return Ok(());
+                }
+                ProxyEnsureAction::Reassign => {}
             }
 
             let iron_control = &self.config.iron_control;
@@ -2642,6 +2650,37 @@ fn iron_proxy_labels(id: &SandboxId, observability_enabled: bool) -> BTreeMap<St
     labels
 }
 
+/// Action to take on an already-running iron-proxy when ensuring a sandbox's
+/// binding before a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyEnsureAction {
+    /// Binding already matches and no fresh grants were reconciled.
+    Skip,
+    /// Binding already matches, but fresh grants were reconciled on this turn:
+    /// force `/v1/sync` + ack wait so Turn 1 sees the new credentials immediately.
+    ForceSync,
+    /// Binding changed (principal, requester, or labels): reassign and sync.
+    Reassign,
+}
+
+fn proxy_ensure_action(
+    annotations: Option<&BTreeMap<String, String>>,
+    principal_id: &str,
+    requester_principal_id: Option<&str>,
+    labels: &BTreeMap<String, String>,
+    force_sync: bool,
+) -> ProxyEnsureAction {
+    if proxy_binding_matches(annotations, principal_id, requester_principal_id, labels) {
+        if force_sync {
+            ProxyEnsureAction::ForceSync
+        } else {
+            ProxyEnsureAction::Skip
+        }
+    } else {
+        ProxyEnsureAction::Reassign
+    }
+}
+
 /// Whether a sandbox's annotations already record the requested proxy binding,
 /// so the ensure path can skip a redundant reassignment. An absent requester
 /// annotation means "no requester" and compares equal to `None`, keeping
@@ -2804,6 +2843,35 @@ mod tests {
             &labels
         ));
         assert!(!proxy_binding_matches(None, "prn_conv", None, &no_labels));
+    }
+
+    #[test]
+    fn proxy_ensure_action_forces_sync_when_grants_added_on_matching_binding() {
+        let no_labels = BTreeMap::new();
+        let both = binding_annotations(Some("prn_conv"), Some("prn_req"));
+
+        assert_eq!(
+            proxy_ensure_action(Some(&both), "prn_conv", Some("prn_req"), &no_labels, false),
+            ProxyEnsureAction::Skip
+        );
+        assert_eq!(
+            proxy_ensure_action(Some(&both), "prn_conv", Some("prn_req"), &no_labels, true),
+            ProxyEnsureAction::ForceSync
+        );
+        assert_eq!(
+            proxy_ensure_action(
+                Some(&both),
+                "prn_conv",
+                Some("prn_other"),
+                &no_labels,
+                false
+            ),
+            ProxyEnsureAction::Reassign
+        );
+        assert_eq!(
+            proxy_ensure_action(Some(&both), "prn_conv", Some("prn_other"), &no_labels, true),
+            ProxyEnsureAction::Reassign
+        );
     }
 
     fn control_target() -> ControlPlaneEgressTarget {

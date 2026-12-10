@@ -4,6 +4,7 @@ import {
   clearRequesterIdentityCacheForTests,
   DEFAULT_SESSION_IDLE_TIMEOUT_MS,
   forwardToSessionApi,
+  GITHUB_PROFILE_CACHE_SUCCESS_TTL_MS,
   harnessRestartPreamble,
   interruptSessionExecution,
   isSessionPrincipalAdmissionDenied,
@@ -13,7 +14,8 @@ import {
   resolveSlackHomeTeamId,
   SessionApiError,
   serializeAttachment,
-  serializeMessage
+  serializeMessage,
+  SLACK_IDENTITY_CACHE_TTL_MS
 } from '../src/session-api'
 import { generativeUiTurnNote } from '../src/generative-ui'
 import { renderSlackDisplayText } from '../src/slack-display-text'
@@ -1146,5 +1148,251 @@ describe('session principal display name', () => {
       }
     )
     expect('slack_conversation_name' in (createBody(requests).metadata ?? {})).toBe(false)
+  })
+
+  test('populates slack_user_email only for active full home-workspace users from users.info', async () => {
+    const cases: Array<{ expectedEmail: string | undefined; name: string; user: JsonObject }> = [
+      {
+        expectedEmail: 'ada@example.com',
+        name: 'active full home-workspace member',
+        user: {
+          deleted: false,
+          id: 'U1',
+          is_app_user: false,
+          is_bot: false,
+          is_restricted: false,
+          is_ultra_restricted: false,
+          name: 'ada',
+          profile: { display_name: 'Ada', email: 'ada@example.com' },
+          team_id: 'THOST'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'deleted user',
+        user: {
+          deleted: true,
+          id: 'U1',
+          profile: { email: 'ada@example.com' },
+          team_id: 'THOST'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'bot user',
+        user: {
+          id: 'U1',
+          is_bot: true,
+          profile: { email: 'bot@example.com' },
+          team_id: 'THOST'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'app user',
+        user: {
+          id: 'U1',
+          is_app_user: true,
+          profile: { email: 'app@example.com' },
+          team_id: 'THOST'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'multi-channel guest (is_restricted)',
+        user: {
+          id: 'U1',
+          is_restricted: true,
+          profile: { email: 'guest@example.com' },
+          team_id: 'THOST'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'single-channel guest (is_ultra_restricted)',
+        user: {
+          id: 'U1',
+          is_ultra_restricted: true,
+          profile: { email: 'guest@example.com' },
+          team_id: 'THOST'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'foreign workspace user',
+        user: {
+          id: 'U1',
+          profile: { email: 'ada@example.com' },
+          team_id: 'TEXTERNAL'
+        }
+      },
+      {
+        expectedEmail: undefined,
+        name: 'mismatched users.info user.id',
+        user: {
+          id: 'UOTHER',
+          profile: { email: 'ada@example.com' },
+          team_id: 'THOST'
+        }
+      }
+    ]
+
+    for (const entry of cases) {
+      const { fetchFn, requests } = fakeApi()
+      const dm = apiMessage('hi')
+      dm.threadId = 'slack:D9:1700000000.000100'
+      dm.raw = { channel: 'D9', team: 'THOST' }
+      dm.teamId = 'THOST'
+      await withSlackStub(
+        url => {
+          if (url.includes('users.info')) {
+            return Response.json({ ok: true, user: entry.user })
+          }
+          // Even if users.profile.get tries to supply spoofed fields, they must
+          // never overwrite authoritative users.info fields.
+          return Response.json({
+            ok: true,
+            profile: {
+              deleted: false,
+              display_name: 'Ada',
+              email: 'spoofed@example.com',
+              is_restricted: false,
+              team_id: 'THOST'
+            }
+          })
+        },
+        async () => {
+          await forwardToSessionApi(
+            { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+            forwardInput(dm)
+          )
+        }
+      )
+      const createMeta = createBody(requests).metadata
+      const execMeta = (executeBody(requests) as { metadata?: JsonObject }).metadata
+      expect(createMeta?.slack_user_email, entry.name).toBe(entry.expectedEmail)
+      expect(execMeta?.slack_user_email, entry.name).toBe(entry.expectedEmail)
+    }
+  })
+
+  test('does not let users.profile.get failure discard authoritative users.info evidence', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const dm = apiMessage('hi')
+    dm.threadId = 'slack:D9:1700000000.000100'
+    dm.raw = { channel: 'D9', team: 'THOST' }
+    dm.teamId = 'THOST'
+    await withSlackStub(
+      url => {
+        if (url.includes('users.info')) {
+          return Response.json({
+            ok: true,
+            user: {
+              deleted: false,
+              id: 'U1',
+              is_app_user: false,
+              is_bot: false,
+              is_restricted: false,
+              is_ultra_restricted: false,
+              name: 'ada',
+              profile: { display_name: 'Ada Lovelace', email: 'ada@example.com' },
+              team_id: 'THOST'
+            }
+          })
+        }
+        throw new Error('users.profile.get network failure')
+      },
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(dm)
+        )
+      }
+    )
+    expect(createBody(requests).metadata?.slack_team_id).toBe('THOST')
+    expect(createBody(requests).metadata?.slack_user_email).toBe('ada@example.com')
+    expect(createBody(requests).metadata?.slack_conversation_name).toBe('Ada Lovelace')
+  })
+
+  test('decouples short Slack identity cache TTL from long GitHub handle cache TTL', async () => {
+    expect(SLACK_IDENTITY_CACHE_TTL_MS).toBeLessThan(GITHUB_PROFILE_CACHE_SUCCESS_TTL_MS)
+    const realDateNow = Date.now
+    let fakeNow = 1_700_000_000_000
+    Date.now = () => fakeNow
+
+    let usersInfoCalls = 0
+    let profileGetCalls = 0
+    let userDeleted = false
+
+    const makeDm = (ts: string) => {
+      const dm = apiMessage('hi', { id: ts })
+      dm.threadId = `slack:D9:${ts}`
+      dm.raw = { channel: 'D9', team: 'THOST' }
+      dm.teamId = 'THOST'
+      return dm
+    }
+
+    try {
+      await withSlackStub(
+        url => {
+          if (url.includes('users.info')) {
+            usersInfoCalls += 1
+            return Response.json({
+              ok: true,
+              user: {
+                deleted: userDeleted,
+                id: 'U1',
+                is_app_user: false,
+                is_bot: false,
+                is_restricted: false,
+                is_ultra_restricted: false,
+                name: 'ada',
+                profile: { display_name: 'Ada', email: 'ada@example.com' },
+                team_id: 'THOST'
+              }
+            })
+          }
+          if (url.includes('users.profile.get')) {
+            profileGetCalls += 1
+            return Response.json({
+              ok: true,
+              profile: {
+                display_name: 'Ada',
+                fields: { Xf1: { label: 'GitHub', value: 'https://github.com/adalovelace' } }
+              }
+            })
+          }
+          return Response.json({ ok: true })
+        },
+        async () => {
+          const first = fakeApi()
+          await forwardToSessionApi(
+            { ...slackOptions(first.fetchFn), slackHomeTeamId: 'THOST' },
+            forwardInput(makeDm('1700000000.000100'))
+          )
+          expect(usersInfoCalls).toBe(1)
+          expect(profileGetCalls).toBe(1)
+          expect((executeBody(first.requests) as { metadata?: JsonObject }).metadata?.slack_user_email).toBe('ada@example.com')
+          expect((executeBody(first.requests) as { metadata?: JsonObject }).metadata?.github_handle).toBe('@adalovelace')
+
+          // Advance past Slack identity TTL, while staying well within GitHub handle TTL.
+          fakeNow += SLACK_IDENTITY_CACHE_TTL_MS + 1_000
+          userDeleted = true
+
+          const second = fakeApi()
+          await forwardToSessionApi(
+            { ...slackOptions(second.fetchFn), slackHomeTeamId: 'THOST' },
+            forwardInput(makeDm('1700000000.000200'))
+          )
+          // users.info was refreshed and dropped slack_user_email for the deactivated user;
+          // users.profile.get stayed cached.
+          expect(usersInfoCalls).toBe(2)
+          expect(profileGetCalls).toBe(1)
+          expect((executeBody(second.requests) as { metadata?: JsonObject }).metadata?.slack_user_email).toBeUndefined()
+          expect((executeBody(second.requests) as { metadata?: JsonObject }).metadata?.github_handle).toBe('@adalovelace')
+        }
+      )
+    } finally {
+      Date.now = realDateNow
+    }
   })
 })

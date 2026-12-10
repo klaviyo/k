@@ -14,10 +14,10 @@ fn principal_fields(principal: &str, fallback_clause: &str) -> String {
         "pr.sync_config_cache_version AS principal_cache_version, \
          to_jsonb(pr) AS principal, u.email AS console_user_email, u.id AS console_user_id, \
          COALESCE(u.admin, false) AS console_user_admin, u.status AS console_user_status, \
-         EXISTS ( \
+         (NULLIF(btrim(pr.slack_team_id), '') IS NOT NULL AND EXISTS ( \
              SELECT 1 FROM slack_bot_channels sb \
-             WHERE sb.team_id = pr.slack_team_id \
-         ) AS slack_bot_home_team, \
+             WHERE lower(btrim(sb.team_id)) = lower(btrim(pr.slack_team_id)) \
+         )) AS slack_bot_home_team, \
          EXISTS ( \
              SELECT 1 FROM grants rg JOIN static_secrets rs ON rs.id = rg.static_secret_id \
              JOIN broker_credentials rb ON rb.id = rs.broker_credential_id \

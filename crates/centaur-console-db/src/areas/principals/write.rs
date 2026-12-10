@@ -11,7 +11,7 @@ use super::request::{PermissionWrite, PrincipalWrite, RoleWrite};
 use super::{
     PERMISSION_ATTRIBUTES, PRINCIPAL_COLUMNS, PRINCIPAL_RESERVED_PREFIX, PermissionPayload,
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
-    principal_defaults,
+    VerifiedSlackClaim, principal_defaults,
 };
 use crate::areas::reconciliation;
 use crate::areas::secrets::Grantee;
@@ -19,6 +19,26 @@ use crate::model::{self, ConsoleModel};
 use crate::timestamp;
 use crate::validation::{ValidateFields, Validation};
 use crate::write;
+
+/// Controls reconciliation and SSO domain checking during a principal write.
+#[derive(Clone, Debug, Default)]
+pub struct PrincipalPersistOptions<'a> {
+    /// When true (used when a [`VerifiedSlackClaim`] is present), run
+    /// credential reconciliation even when no column on `principals` changed.
+    pub force_reconcile: bool,
+    /// Explicit SSO email domain allowlist. `None` reads
+    /// `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` from the environment.
+    pub allowed_sso_domains: Option<&'a [String]>,
+}
+
+/// Outcome of upserting a principal, including whether reconciliation newly
+/// inserted at least one direct grant.
+#[derive(Clone, Debug)]
+pub struct PrincipalUpsertOutcome {
+    pub view: super::PrincipalView,
+    pub was_new: bool,
+    pub grants_added: bool,
+}
 
 #[derive(Clone, Debug)]
 struct PrincipalDraft {
@@ -181,9 +201,25 @@ impl PrincipalDraft {
         Ok(())
     }
 
-    /// Links the console user by Slack email, called only when the body carried
-    /// a `slack_email` key.
-    async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
+    /// Links a `slack_dm` principal to a Console user using the single unified
+    /// rule:
+    /// - `slack_team_id` must be verified server-side as the bot's home Slack
+    ///   workspace (`slack_bot_channels`);
+    /// - `slack_email` must be permitted by `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`
+    ///   when configured;
+    /// - `slack_email` must match a **unique active** Console user
+    ///   (`status = 'active'`, `email <> SYSTEM_USER_EMAIL`) who holds a
+    ///   verified SSO identity (`email_verified = true`,
+    ///   `provider IN ('okta', 'google', 'slack')`) matching
+    ///   `lower(btrim(email))` — password-only users are never matched;
+    /// - an existing `console_user_id` is never silently reassigned to a
+    ///   different user on conflict and never flapped to `NULL` on absent or
+    ///   unmatched email (explicit `console_user_id` updates still control it).
+    async fn link_console_user(
+        &mut self,
+        conn: &mut PgConnection,
+        allowed_domains: &[String],
+    ) -> Result<()> {
         if self.kind.as_deref() != Some("slack_dm") {
             return Ok(());
         }
@@ -195,12 +231,73 @@ impl PrincipalDraft {
         else {
             return Ok(());
         };
-        self.console_user_id =
-            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 AND email <> $2")
-                .bind(email.to_lowercase())
-                .bind(crate::SYSTEM_USER_EMAIL)
-                .fetch_optional(conn)
-                .await?;
+        let Some(slack_user_id) = self
+            .slack_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(slack_team_id) = self
+            .slack_team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        if !crate::slack_bot_home_team_conn(conn, slack_team_id).await? {
+            return Ok(());
+        }
+        if !crate::sso_email_allowed_for_domains(Some(email), allowed_domains) {
+            return Ok(());
+        }
+        let matched_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT u.id \
+             FROM users u \
+             JOIN user_identities ui ON ui.user_id = u.id \
+             WHERE u.status = 'active' \
+               AND lower(btrim(u.email)) <> lower($2) \
+               AND ui.email_verified = true \
+               AND ui.provider IN ('okta', 'google', 'slack') \
+               AND lower(btrim(ui.email)) = $1 \
+             ORDER BY u.id \
+             LIMIT 2",
+        )
+        .bind(email.to_ascii_lowercase())
+        .bind(crate::SYSTEM_USER_EMAIL)
+        .fetch_all(&mut *conn)
+        .await?;
+        match matched_ids.as_slice() {
+            [matched_id] => match self.console_user_id {
+                None => {
+                    self.console_user_id = Some(*matched_id);
+                }
+                Some(existing_id) if existing_id == *matched_id => {}
+                Some(existing_id) => {
+                    tracing::warn!(
+                        principal_id = self.id,
+                        foreign_id = self.foreign_id.as_deref().unwrap_or(""),
+                        slack_user_id,
+                        slack_team_id,
+                        existing_console_user_id = existing_id,
+                        matched_console_user_id = *matched_id,
+                        "refusing to silently reassign slack_dm console_user_id on conflict"
+                    );
+                }
+            },
+            [] => {}
+            _ => {
+                tracing::warn!(
+                    principal_id = self.id,
+                    foreign_id = self.foreign_id.as_deref().unwrap_or(""),
+                    slack_user_id,
+                    slack_team_id,
+                    "ambiguous verified SSO email match for slack_dm principal; skipping auto-link"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -433,21 +530,56 @@ async fn persist_principal_row(
 /// Applies a merged principal draft and runs the side effects a save fires:
 /// the submitted permission set and credential reconciliation. Default roles
 /// resolve dynamically without materializing `principal_roles` rows.
+///
+/// Returns `(row, grants_added)`.
 async fn persist_principal(
     conn: &mut PgConnection,
     mut draft: PrincipalDraft,
     write: &PrincipalWrite,
     was_new: bool,
-) -> Result<PrincipalRow> {
+    options: &PrincipalPersistOptions<'_>,
+) -> Result<(PrincipalRow, bool)> {
     draft.apply(write);
     draft.apply_defaults(conn).await?;
-    if write.slack_email.is_some() {
-        draft.link_console_user(conn).await?;
+    if write.slack_email.is_some() && write.console_user_id.is_none() {
+        let env_domains;
+        let allowed_domains = match options.allowed_sso_domains {
+            Some(domains) => domains,
+            None => {
+                env_domains = crate::sso_email_domains_from_env();
+                &env_domains
+            }
+        };
+        draft.link_console_user(conn, allowed_domains).await?;
     }
     draft.apply_sandbox_repo_cache_label();
     validate_principal(conn, &mut draft).await?;
+
+    // Serialize principal linking/updates + reconciliation with concurrent
+    // OAuth credential connects for the same Console user. Locking `users`
+    // before writing `principals` or `grants` matches the lock order in the
+    // OAuth callback flow and eliminates READ COMMITTED write-skew.
+    if let Some(user_id) = draft.console_user_id
+        && matches!(draft.kind.as_deref(), Some("slack_dm" | "console_user"))
+    {
+        let active = crate::lock_user_for_reconciliation(conn, user_id).await?;
+        let original_user_id = draft.original.as_ref().and_then(|row| row.console_user_id);
+        if original_user_id != Some(user_id)
+            && write.console_user_id.is_none()
+            && active != Some(true)
+        {
+            draft.console_user_id = original_user_id;
+        }
+    }
+
     if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
-        return Ok(draft.original.expect("existing principal"));
+        let existing = draft.original.expect("existing principal");
+        let grants_added = if options.force_reconcile {
+            reconciliation::apply_for_principal(conn, existing.id).await? > 0
+        } else {
+            false
+        };
+        return Ok((existing, grants_added));
     }
     let row = persist_principal_row(conn, &draft).await?;
     if let Some(permissions) = &write.slack_channel_permissions {
@@ -459,8 +591,8 @@ async fn persist_principal(
         )
         .await?;
     }
-    reconciliation::apply_for_principal(conn, row.id).await?;
-    Ok(row)
+    let grants_added = reconciliation::apply_for_principal(conn, row.id).await? > 0;
+    Ok((row, grants_added))
 }
 
 pub async fn create_principal(
@@ -482,7 +614,15 @@ pub(crate) async fn create_principal_in_tx(
     created_by: i64,
 ) -> Result<PrincipalRow> {
     let draft = PrincipalDraft::new(write.foreign_id.clone(), created_by);
-    persist_principal(conn, draft, write, true).await
+    let (row, _) = persist_principal(
+        conn,
+        draft,
+        write,
+        true,
+        &PrincipalPersistOptions::default(),
+    )
+    .await?;
+    Ok(row)
 }
 
 pub async fn upsert_principal(
@@ -491,18 +631,144 @@ pub async fn upsert_principal(
     write: &PrincipalWrite,
     created_by: i64,
 ) -> Result<(super::PrincipalView, bool)> {
-    let (row, was_new) = match upsert_principal_once(pool, identifier, write, created_by).await {
-        // Two first-time upserts of one foreign id race to insert it; the loser
-        // retries once and updates the row the winner created.
-        Err(error) if lost_insert_race(&error, identifier, PRINCIPAL_RESERVED_PREFIX) => {
-            upsert_principal_once(pool, identifier, write, created_by).await?
+    let outcome = upsert_principal_with_options(
+        pool,
+        identifier,
+        write,
+        created_by,
+        &PrincipalPersistOptions::default(),
+    )
+    .await?;
+    Ok((outcome.view, outcome.was_new))
+}
+
+/// Upsert a principal while applying an optional [`VerifiedSlackClaim`].
+///
+/// Only when `claim` is `Some` and matches the principal's `(kind, slack_user_id,
+/// slack_team_id)` is `slack_email` populated from the claim and reconciliation
+/// forced even when no column changed.
+pub async fn upsert_principal_with_claim(
+    pool: &PgPool,
+    identifier: &str,
+    write: &PrincipalWrite,
+    created_by: i64,
+    claim: Option<&VerifiedSlackClaim>,
+) -> Result<PrincipalUpsertOutcome> {
+    let mut effective_write = write.clone();
+    let force_reconcile = if let Some(claim) = claim {
+        let kind = write.kind.as_ref().and_then(|value| value.as_deref());
+        let slack_user_id = write
+            .slack_user_id
+            .as_ref()
+            .and_then(|value| value.as_deref());
+        let slack_team_id = write
+            .slack_team_id
+            .as_ref()
+            .and_then(|value| value.as_deref());
+        if claim.matches_principal(kind, slack_user_id, slack_team_id) {
+            effective_write.slack_email = Some(Some(claim.slack_user_email().to_owned()));
+            true
+        } else {
+            false
         }
-        result => result?,
+    } else {
+        false
     };
+    upsert_principal_with_options(
+        pool,
+        identifier,
+        &effective_write,
+        created_by,
+        &PrincipalPersistOptions {
+            force_reconcile,
+            allowed_sso_domains: None,
+        },
+    )
+    .await
+}
+
+pub async fn upsert_principal_with_options(
+    pool: &PgPool,
+    identifier: &str,
+    write: &PrincipalWrite,
+    created_by: i64,
+    options: &PrincipalPersistOptions<'_>,
+) -> Result<PrincipalUpsertOutcome> {
+    let (row, was_new, grants_added) =
+        match upsert_principal_once(pool, identifier, write, created_by, options).await {
+            // Two first-time upserts of one foreign id race to insert it; the loser
+            // retries once and updates the row the winner created.
+            Err(error) if lost_insert_race(&error, identifier, PRINCIPAL_RESERVED_PREFIX) => {
+                upsert_principal_once(pool, identifier, write, created_by, options).await?
+            }
+            result => result?,
+        };
     let view = load_principal_view(pool, row.id)
         .await?
         .ok_or_else(|| PrincipalError::Internal("principal vanished after upsert".to_owned()))?;
-    Ok((view, was_new))
+    Ok(PrincipalUpsertOutcome {
+        view,
+        was_new,
+        grants_added,
+    })
+}
+
+/// Link and reconcile an existing `slack_dm` principal from a verified Slack
+/// ingress claim without creating a new principal or modifying unrelated
+/// operator-managed fields (e.g. under `preapproved_only` admission or
+/// pre-existing named-bot DM sessions).
+///
+/// If the principal exists and is not a matching `slack_dm` principal (for
+/// example, a `bot` or `slack_channel` principal), it is returned untouched
+/// with `grants_added = false`. Returns `NotFound` when no principal exists
+/// for `identifier`.
+pub async fn link_existing_slack_dm_principal(
+    pool: &PgPool,
+    identifier: &str,
+    claim: &VerifiedSlackClaim,
+) -> Result<(super::PrincipalView, bool)> {
+    link_existing_slack_dm_principal_with_domains(pool, identifier, claim, None).await
+}
+
+pub async fn link_existing_slack_dm_principal_with_domains(
+    pool: &PgPool,
+    identifier: &str,
+    claim: &VerifiedSlackClaim,
+    allowed_sso_domains: Option<&[String]>,
+) -> Result<(super::PrincipalView, bool)> {
+    let mut tx = pool.begin().await?;
+    let row = if identifier.starts_with(PRINCIPAL_RESERVED_PREFIX) {
+        model::find_by_oid::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
+            .await?
+            .ok_or_else(model::Principal::not_found)?
+    } else {
+        model::find_by_foreign_id::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
+            .await?
+            .ok_or_else(model::Principal::not_found)?
+    };
+    let (row, grants_added) = if claim.matches_principal(
+        Some(&row.kind),
+        row.slack_user_id.as_deref(),
+        row.slack_team_id.as_deref(),
+    ) {
+        let draft = PrincipalDraft::from_row(&row);
+        let write = PrincipalWrite {
+            slack_email: Some(Some(claim.slack_user_email().to_owned())),
+            ..PrincipalWrite::default()
+        };
+        let options = PrincipalPersistOptions {
+            force_reconcile: true,
+            allowed_sso_domains,
+        };
+        persist_principal(&mut tx, draft, &write, false, &options).await?
+    } else {
+        (row, false)
+    };
+    tx.commit().await?;
+    let view = load_principal_view(pool, row.id)
+        .await?
+        .ok_or_else(|| PrincipalError::Internal("principal vanished after link".to_owned()))?;
+    Ok((view, grants_added))
 }
 
 async fn upsert_principal_once(
@@ -510,7 +776,8 @@ async fn upsert_principal_once(
     identifier: &str,
     write: &PrincipalWrite,
     created_by: i64,
-) -> Result<(PrincipalRow, bool)> {
+    options: &PrincipalPersistOptions<'_>,
+) -> Result<(PrincipalRow, bool, bool)> {
     let mut tx = pool.begin().await?;
     let (draft, was_new) = if identifier.starts_with(PRINCIPAL_RESERVED_PREFIX) {
         let row = model::find_by_oid::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
@@ -530,9 +797,9 @@ async fn upsert_principal_once(
         }
     };
 
-    let row = persist_principal(&mut tx, draft, write, was_new).await?;
+    let (row, grants_added) = persist_principal(&mut tx, draft, write, was_new, options).await?;
     tx.commit().await?;
-    Ok((row, was_new))
+    Ok((row, was_new, grants_added))
 }
 
 pub async fn delete_principal(pool: &PgPool, view: &super::PrincipalView) -> Result<()> {

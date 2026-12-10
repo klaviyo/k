@@ -15,6 +15,7 @@ use crate::{
 use centaur_console_db::ConsoleUser;
 
 const STATIC_ADMIN_IDENTITY: &str = "api-rs-admin";
+pub(crate) const SLACKBOT_IDENTITY: &str = "slackbot";
 /// Audience of the single sandbox token proxy-sync mints. Distinct from
 /// [`API_JWT_AUDIENCE`] so neither kind of token can be read as the other.
 pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
@@ -377,6 +378,11 @@ impl AuthenticatedCaller {
         &self.identity
     }
 
+    /// Whether this caller authenticated with the dedicated Slack ingress key.
+    pub(crate) fn is_slackbot_ingress(&self) -> bool {
+        self.class == CallerClass::Ingress && self.identity == SLACKBOT_IDENTITY
+    }
+
     pub(crate) const fn platform_prefixes(&self) -> Option<&'static [&'static str]> {
         self.platform_prefixes
     }
@@ -430,7 +436,7 @@ impl ApiAuthConfig {
             if spec.watch_signals {
                 capabilities.push(Capability::WatchSignals);
             }
-            if spec.identity == "slackbot" {
+            if spec.identity == SLACKBOT_IDENTITY {
                 capabilities.push(Capability::WorkflowsActions);
                 capabilities.push(Capability::SlackExternalTeamsRead);
                 capabilities.push(Capability::SlackBotsRead);
@@ -482,7 +488,7 @@ impl ApiAuthConfig {
         jwt_secret: impl Into<String>,
     ) -> Self {
         let callers = vec![static_caller(
-            "slackbot",
+            SLACKBOT_IDENTITY,
             CallerClass::Ingress,
             slack_key.into(),
             [
@@ -664,7 +670,7 @@ pub enum ApiAuthConfigError {
 const INGRESS_SPECS: &[IngressSpec] = &[
     IngressSpec {
         env_var: "SLACKBOT_API_KEY",
-        identity: "slackbot",
+        identity: SLACKBOT_IDENTITY,
         platform_prefixes: &["slack:"],
         workflow_events: true,
         watch_signals: true,

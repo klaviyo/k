@@ -1820,7 +1820,8 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Principal, IronControlError> {
+            _verified_slack_claim: Option<&centaur_session_runtime::VerifiedSlackClaim>,
+        ) -> Result<centaur_iron_control::ResolvedPrincipal, IronControlError> {
             Err(IronControlError::NotFound {
                 resource: "test principal",
                 ident: "force-start".to_owned(),
@@ -1832,7 +1833,8 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Option<Principal>, IronControlError> {
+            _verified_slack_claim: Option<&centaur_session_runtime::VerifiedSlackClaim>,
+        ) -> Result<Option<centaur_iron_control::ResolvedPrincipal>, IronControlError> {
             Ok(None)
         }
 

@@ -2378,3 +2378,117 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
         .bind(f.admin).bind(format!("W{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
 }
+
+#[tokio::test]
+async fn owner_only_allows_verified_home_workspace_slack_dm_console_user_link() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // Okta SSO user with NO provider='slack' row in user_identities.
+    let home_team = format!("T{}", f.unique[..10].to_uppercase());
+    let foreign_team = format!("T9{}", f.unique[..9].to_uppercase());
+    let slack_uid = format!("U{}", f.unique[..10].to_uppercase());
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+         (team_id, channel_id, bot_user_id, name, private, archived, active, created_at, updated_at) \
+         VALUES ($1, $2, 'UBOT00001', 'general', false, false, true, now(), now())",
+    )
+    .bind(&home_team)
+    .bind(format!("C{}", f.unique[..10].to_uppercase()))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let channel = f.principal("channel").await;
+    let dm = f.principal("okta-slack-dm").await;
+    sqlx::query(
+        "UPDATE principals SET kind = 'slack_dm', slack_user_id = $1, slack_team_id = $2, console_user_id = $3 WHERE id = $4",
+    )
+    .bind(&slack_uid)
+    .bind(&home_team)
+    .bind(f.admin)
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let app = f.oauth_app("owner-only-okta", true).await;
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(app)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let credential = f.broker_credential("okta-owner", Some(app), true).await;
+    let secret = f
+        .wrapper_secret("okta-owner", credential, credential, "okta.mcp.test")
+        .await;
+    f.grant(Grantee::Principal(dm), "static_secret_id", secret, DIRECT)
+        .await;
+
+    // Works in both a Slack DM turn and a Slack channel mention turn.
+    let dm_token = f.proxy(Some(dm), None, json!({})).await;
+    let channel_token = f.proxy(Some(channel), Some(dm), json!({})).await;
+    assert_eq!(
+        secret_hosts(&f.sync(&dm_token).await),
+        vec!["okta.mcp.test"]
+    );
+    assert_eq!(
+        secret_hosts(&f.sync(&channel_token).await),
+        vec!["okta.mcp.test"]
+    );
+
+    // Foreign Slack team (not in slack_bot_channels) is denied.
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&foreign_team)
+        .bind(dm)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(secret_hosts(&f.sync(&dm_token).await).is_empty());
+    assert!(secret_hosts(&f.sync(&channel_token).await).is_empty());
+
+    // Restore home team, then disable user -> denied immediately (cache bypassed).
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&home_team)
+        .bind(dm)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        secret_hosts(&f.sync(&dm_token).await),
+        vec!["okta.mcp.test"]
+    );
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(secret_hosts(&f.sync(&dm_token).await).is_empty());
+    assert!(secret_hosts(&f.sync(&channel_token).await).is_empty());
+
+    // Restore active user, change kind away from slack_dm -> denied.
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE principals SET kind = 'user' WHERE id = $1")
+        .bind(dm)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(secret_hosts(&f.sync(&dm_token).await).is_empty());
+    assert!(secret_hosts(&f.sync(&channel_token).await).is_empty());
+
+    // Cleanup home team row.
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+}

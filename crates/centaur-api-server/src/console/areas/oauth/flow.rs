@@ -566,6 +566,13 @@ async fn upsert_credential(
         {
             return Err(UpsertFailure::AccountMismatch);
         }
+    } else {
+        // Serialize personal OAuth credential writes + reconciliation with
+        // concurrent `slack_dm` -> `console_user_id` linking for the same user
+        // so READ COMMITTED write-skew cannot drop a direct grant.
+        centaur_console_db::lock_user_for_reconciliation(&mut tx, user.id)
+            .await
+            .map_err(|error| UpsertFailure::Internal("lock_user", error.to_string()))?;
     }
     let existing = credential_for_app_subject(&mut tx, app.id, &subject).await?;
     if let Some(existing) = &existing

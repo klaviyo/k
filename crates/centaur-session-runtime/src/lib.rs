@@ -20,6 +20,7 @@ use std::{
 pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
+pub use centaur_iron_control::{ResolvedPrincipal, VerifiedSlackClaim};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
     SandboxBackend, SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile,
@@ -117,14 +118,28 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
         thread_key: &str,
         metadata: Option<&Value>,
         create_if_missing: bool,
-    ) -> Result<Principal, IronControlError>;
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<ResolvedPrincipal, IronControlError>;
 
     async fn register_requester(
         &self,
         thread_key: &str,
         metadata: Option<&Value>,
         create_if_missing: bool,
-    ) -> Result<Option<Principal>, IronControlError>;
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<Option<ResolvedPrincipal>, IronControlError>;
+
+    async fn link_existing_slack_dm_principal(
+        &self,
+        principal: &str,
+        claim: &VerifiedSlackClaim,
+    ) -> Result<ResolvedPrincipal, IronControlError> {
+        let _ = claim;
+        Ok(ResolvedPrincipal {
+            principal: self.get_principal(principal).await?,
+            grants_added: false,
+        })
+    }
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
 }
@@ -136,8 +151,16 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
         thread_key: &str,
         metadata: Option<&Value>,
         create_if_missing: bool,
-    ) -> Result<Principal, IronControlError> {
-        SessionRegistrar::resolve_session(self, thread_key, metadata, create_if_missing).await
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<ResolvedPrincipal, IronControlError> {
+        SessionRegistrar::resolve_session_with_claim(
+            self,
+            thread_key,
+            metadata,
+            create_if_missing,
+            verified_slack_claim,
+        )
+        .await
     }
 
     async fn register_requester(
@@ -145,8 +168,24 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
         thread_key: &str,
         metadata: Option<&Value>,
         create_if_missing: bool,
-    ) -> Result<Option<Principal>, IronControlError> {
-        SessionRegistrar::resolve_requester(self, thread_key, metadata, create_if_missing).await
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> Result<Option<ResolvedPrincipal>, IronControlError> {
+        SessionRegistrar::resolve_requester_with_claim(
+            self,
+            thread_key,
+            metadata,
+            create_if_missing,
+            verified_slack_claim,
+        )
+        .await
+    }
+
+    async fn link_existing_slack_dm_principal(
+        &self,
+        principal: &str,
+        claim: &VerifiedSlackClaim,
+    ) -> Result<ResolvedPrincipal, IronControlError> {
+        SessionRegistrar::link_existing_slack_dm_principal(self, principal, claim).await
     }
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
@@ -208,6 +247,10 @@ pub struct SessionRuntime {
     /// MCP Code Mode configuration, endpoint cache, and single-flight table.
     /// `None` means Code Mode is disabled on this control plane.
     codemode: Option<codemode::CodemodeState>,
+    /// Threads whose principal linking/reconciliation newly added grants during
+    /// session admission and therefore require a forced `/v1/sync` + ack wait
+    /// if the next turn reuses an already-bound warm sandbox.
+    pending_proxy_sync_threads: Arc<DashSet<ThreadKey>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -741,6 +784,7 @@ struct EnsureSessionSandboxRequest<'a> {
     proxy_labels: &'a BTreeMap<String, String>,
     desired_capabilities: &'a SessionSandboxCapabilities,
     execution_id: &'a str,
+    force_proxy_sync: bool,
 }
 
 struct PersonaResolution {
@@ -778,6 +822,7 @@ impl SessionRuntime {
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
             codemode: None,
+            pending_proxy_sync_threads: Arc::new(DashSet::new()),
         }
     }
 
@@ -1253,6 +1298,7 @@ impl SessionRuntime {
             on_harness_conflict,
             None,
             SessionPrincipalAdmission::Automatic,
+            None,
         )
         .await
     }
@@ -1268,6 +1314,28 @@ impl SessionRuntime {
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
+        self.create_or_get_admitted_session_with_slack_claim(
+            thread_key,
+            harness,
+            persona_id,
+            metadata,
+            on_harness_conflict,
+            None,
+        )
+        .await
+    }
+
+    /// Create or load an ingress session with an optional typed
+    /// [`VerifiedSlackClaim`] minted at authenticated `slackbot` HTTP admission.
+    pub async fn create_or_get_admitted_session_with_slack_claim(
+        &self,
+        thread_key: &ThreadKey,
+        harness: impl Into<HarnessSelection>,
+        persona_id: Option<&str>,
+        metadata: Option<Value>,
+        on_harness_conflict: HarnessConflictPolicy,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
+    ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
             harness.into(),
@@ -1276,6 +1344,7 @@ impl SessionRuntime {
             on_harness_conflict,
             None,
             self.session_principal_admission,
+            verified_slack_claim,
         )
         .await
     }
@@ -1292,6 +1361,32 @@ impl SessionRuntime {
         on_harness_conflict: HarnessConflictPolicy,
         principal_foreign_id: Option<&str>,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
+        self.create_or_get_session_with_principal_and_slack_claim(
+            thread_key,
+            harness,
+            persona_id,
+            metadata,
+            on_harness_conflict,
+            principal_foreign_id,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::create_or_get_session_with_principal`], carrying an optional
+    /// typed [`VerifiedSlackClaim`] so pre-existing named-bot DM sessions bound
+    /// to a `slack_dm` principal still link and reconcile on follow-up turns.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_or_get_session_with_principal_and_slack_claim(
+        &self,
+        thread_key: &ThreadKey,
+        harness: impl Into<HarnessSelection>,
+        persona_id: Option<&str>,
+        metadata: Option<Value>,
+        on_harness_conflict: HarnessConflictPolicy,
+        principal_foreign_id: Option<&str>,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
+    ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
             harness.into(),
@@ -1300,6 +1395,7 @@ impl SessionRuntime {
             on_harness_conflict,
             principal_foreign_id,
             SessionPrincipalAdmission::Automatic,
+            verified_slack_claim,
         )
         .await
     }
@@ -1314,6 +1410,7 @@ impl SessionRuntime {
         on_harness_conflict: HarnessConflictPolicy,
         principal_foreign_id: Option<&str>,
         admission: SessionPrincipalAdmission,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         let principal_foreign_id = match principal_foreign_id {
             Some(foreign_id) if foreign_id.trim().is_empty() => {
@@ -1348,18 +1445,36 @@ impl SessionRuntime {
             let mut harness_switched = false;
             let mut session_metadata = default_metadata(metadata);
             let proxy_labels = proxy_labels_from_session_metadata(thread_key, &session_metadata);
-            let registered_principal = match principal_foreign_id {
-                Some(foreign_id) => self.iron_control.get_principal(foreign_id).await?,
+            let resolved_principal = match principal_foreign_id {
+                Some(foreign_id) => match verified_slack_claim
+                    .as_ref()
+                    .filter(|_| thread_key.is_slack_dm())
+                {
+                    Some(claim) => {
+                        self.iron_control
+                            .link_existing_slack_dm_principal(foreign_id, claim)
+                            .await?
+                    }
+                    None => ResolvedPrincipal {
+                        principal: self.iron_control.get_principal(foreign_id).await?,
+                        grants_added: false,
+                    },
+                },
                 None => {
                     self.iron_control
                         .register_session(
                             thread_key.as_str(),
                             Some(&session_metadata),
                             admission.create_if_missing(),
+                            verified_slack_claim.as_ref(),
                         )
                         .await?
                 }
             };
+            if resolved_principal.grants_added {
+                self.pending_proxy_sync_threads.insert(thread_key.clone());
+            }
+            let registered_principal = resolved_principal.principal;
             let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
             // A session's persona is fixed by the first successful create.
             // Use the stored persona before the requested one so later persona
@@ -1937,7 +2052,18 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         input: ExecuteSessionInput,
     ) -> Result<SessionExecution, SessionRuntimeError> {
-        self.execute_session_impl(thread_key, input, None).await
+        self.execute_session_impl(thread_key, input, None, None)
+            .await
+    }
+
+    pub async fn execute_session_with_slack_claim(
+        &self,
+        thread_key: &ThreadKey,
+        input: ExecuteSessionInput,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
+    ) -> Result<SessionExecution, SessionRuntimeError> {
+        self.execute_session_impl(thread_key, input, None, verified_slack_claim)
+            .await
     }
 
     async fn drive_session_execution(
@@ -1945,8 +2071,9 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         execution_id: &str,
         input: ExecuteSessionInput,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
     ) -> Result<SessionExecution, SessionRuntimeError> {
-        self.execute_session_impl(thread_key, input, Some(execution_id))
+        self.execute_session_impl(thread_key, input, Some(execution_id), verified_slack_claim)
             .await
     }
 
@@ -1955,6 +2082,7 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         input: ExecuteSessionInput,
         persisted_execution_id: Option<&str>,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
     ) -> Result<SessionExecution, SessionRuntimeError> {
         let admission = self.execution_admission.read().await;
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -2011,7 +2139,7 @@ impl SessionRuntime {
                 && let Some(brain) = self.nanocode_brain(&session)
             {
                 return self
-                    .submit_brain_turn(
+                    .submit_brain_turn_with_claim(
                         &brain,
                         thread_key,
                         &session,
@@ -2022,6 +2150,7 @@ impl SessionRuntime {
                             idle_timeout_ms,
                             max_duration_ms,
                         },
+                        verified_slack_claim,
                     )
                     .await;
             }
@@ -2198,9 +2327,25 @@ impl SessionRuntime {
                     .await;
                 return Err(error);
             }
-            let requester_principal_id = self
-                .resolve_requester_principal(thread_key, requester_metadata.as_ref())
+            let dm_grants_added = if thread_key.is_slack_dm() {
+                self.link_existing_slack_dm_principal_best_effort(
+                    thread_key,
+                    session.iron_control_principal.as_deref(),
+                    verified_slack_claim.as_ref(),
+                )
+                .await
+            } else {
+                false
+            };
+            let (requester_principal_id, requester_grants_added) = self
+                .resolve_requester_principal(
+                    thread_key,
+                    requester_metadata.as_ref(),
+                    verified_slack_claim.as_ref(),
+                )
                 .await;
+            let pending_proxy_sync = self.pending_proxy_sync_threads.contains(thread_key);
+            let force_proxy_sync = pending_proxy_sync || dm_grants_added || requester_grants_added;
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
                 .await
@@ -2225,11 +2370,17 @@ impl SessionRuntime {
                     proxy_labels: &session.proxy_labels,
                     desired_capabilities: &desired_capabilities,
                     execution_id: &execution.execution_id,
+                    force_proxy_sync,
                 })
                 .instrument(execution_trace_span.clone())
                 .await
             {
-                Ok(sandbox_id) => sandbox_id,
+                Ok(sandbox_id) => {
+                    if pending_proxy_sync {
+                        self.pending_proxy_sync_threads.remove(thread_key);
+                    }
+                    sandbox_id
+                }
                 Err(error) => {
                     self.record_execution_failure(thread_key, &execution.execution_id, &error)
                         .await;
@@ -2327,6 +2478,20 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         input: ExecuteSessionInput,
     ) -> Result<SessionExecution, SessionRuntimeError> {
+        self.enqueue_session_execution_with_slack_claim(thread_key, input, None)
+            .await
+    }
+
+    /// Persist an execution request and carry an optional typed
+    /// [`VerifiedSlackClaim`] in memory for the live dispatch (never persisted
+    /// into the queued execution row, so replayed/adopted executions cannot
+    /// trigger email-based linking).
+    pub async fn enqueue_session_execution_with_slack_claim(
+        &self,
+        thread_key: &ThreadKey,
+        input: ExecuteSessionInput,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
+    ) -> Result<SessionExecution, SessionRuntimeError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
@@ -2341,7 +2506,13 @@ impl SessionRuntime {
         // sandbox, and spawns no driver for them.
         if let Some(brain) = self.nanocode_brain(&session) {
             return self
-                .submit_brain_turn(&brain, thread_key, &session, input)
+                .submit_brain_turn_with_claim(
+                    &brain,
+                    thread_key,
+                    &session,
+                    input,
+                    verified_slack_claim,
+                )
                 .await;
         }
         let _admission = self.execution_admission.read().await;
@@ -2375,16 +2546,20 @@ impl SessionRuntime {
             .await?;
 
         if execution.execution.status == ExecutionStatus::Queued {
-            let persisted_input = if execution.created {
-                input
+            let (persisted_input, claim) = if execution.created {
+                (input, verified_slack_claim)
             } else {
-                self.load_persisted_execute_request(&execution.execution.execution_id)
-                    .await?
+                (
+                    self.load_persisted_execute_request(&execution.execution.execution_id)
+                        .await?,
+                    None,
+                )
             };
             self.spawn_session_execution(
                 thread_key.clone(),
                 execution.execution.execution_id.clone(),
                 persisted_input,
+                claim,
             );
         }
 
@@ -2404,12 +2579,25 @@ impl SessionRuntime {
     /// response the `/execute` contract expects. The execution id is the brain
     /// request id, so a retried execute with the same idempotency key maps to
     /// the same turn.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn submit_brain_turn(
         &self,
         brain: &BrainClient,
         thread_key: &ThreadKey,
         session: &Session,
         input: ExecuteSessionInput,
+    ) -> Result<SessionExecution, SessionRuntimeError> {
+        self.submit_brain_turn_with_claim(brain, thread_key, session, input, None)
+            .await
+    }
+
+    async fn submit_brain_turn_with_claim(
+        &self,
+        brain: &BrainClient,
+        thread_key: &ThreadKey,
+        session: &Session,
+        input: ExecuteSessionInput,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
     ) -> Result<SessionExecution, SessionRuntimeError> {
         let folded = fold_brain_input_lines(input.input_lines);
         if folded.len() != 1 {
@@ -2492,6 +2680,7 @@ impl SessionRuntime {
                 &request_id,
                 input.metadata.as_ref(),
                 fallback_principal,
+                verified_slack_claim.as_ref(),
             )
             .await;
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
@@ -2683,6 +2872,7 @@ impl SessionRuntime {
         execution_id: &str,
         metadata: Option<&Value>,
         fallback_principal: Option<&str>,
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2690,6 +2880,15 @@ impl SessionRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|principal| !principal.is_empty())?;
+        if thread_key.is_slack_dm() {
+            let _ = self
+                .link_existing_slack_dm_principal_best_effort(
+                    thread_key,
+                    Some(principal),
+                    verified_slack_claim,
+                )
+                .await;
+        }
         let fallback_principal = fallback_principal
             .map(str::trim)
             .filter(|fb| !fb.is_empty() && *fb != principal);
@@ -2710,7 +2909,9 @@ impl SessionRuntime {
                 return None;
             }
         };
-        let requester = self.resolve_requester_principal(thread_key, metadata).await;
+        let (requester, _) = self
+            .resolve_requester_principal(thread_key, metadata, verified_slack_claim)
+            .await;
         let grant = TurnGrant {
             principal: principal.to_owned(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
@@ -2925,11 +3126,12 @@ impl SessionRuntime {
         thread_key: ThreadKey,
         execution_id: String,
         input: ExecuteSessionInput,
+        verified_slack_claim: Option<VerifiedSlackClaim>,
     ) {
         let runtime = self.clone();
         tokio::spawn(async move {
             if let Err(error) = runtime
-                .drive_session_execution(&thread_key, &execution_id, input)
+                .drive_session_execution(&thread_key, &execution_id, input, verified_slack_claim)
                 .await
             {
                 warn!(
@@ -3417,6 +3619,7 @@ impl SessionRuntime {
             proxy_labels,
             desired_capabilities,
             execution_id,
+            force_proxy_sync,
         } = request;
         let span = info_span!(
             "centaur.api_rs.sandbox.ensure",
@@ -3489,6 +3692,7 @@ impl SessionRuntime {
                                         principal_id,
                                         requester_principal,
                                         proxy_labels,
+                                        force_proxy_sync,
                                     )
                                     .await?;
                             }
@@ -3545,6 +3749,7 @@ impl SessionRuntime {
                                                 principal_id,
                                                 requester_principal,
                                                 proxy_labels,
+                                                force_proxy_sync,
                                             )
                                             .await?;
                                     }
@@ -3822,21 +4027,26 @@ impl SessionRuntime {
     /// the execute metadata. `None` for DM and non-Slack threads (the
     /// registrar decides) and on registrar failure: a broken requester lookup
     /// must degrade to today's requester-less turn, never fail the execution.
+    ///
+    /// Returns `(requester_principal_id, grants_added)`.
     async fn resolve_requester_principal(
         &self,
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
-    ) -> Option<String> {
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> (Option<String>, bool) {
         match self
             .iron_control
             .register_requester(
                 thread_key.as_str(),
                 metadata,
                 self.session_principal_admission.create_if_missing(),
+                verified_slack_claim,
             )
             .await
         {
-            Ok(principal) => principal.map(|principal| principal.id),
+            Ok(Some(resolved)) => (Some(resolved.principal.id), resolved.grants_added),
+            Ok(None) => (None, false),
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -3845,7 +4055,36 @@ impl SessionRuntime {
                     %error,
                     "failed to register requester principal; proceeding without a requester"
                 );
-                None
+                (None, false)
+            }
+        }
+    }
+
+    async fn link_existing_slack_dm_principal_best_effort(
+        &self,
+        thread_key: &ThreadKey,
+        principal_id: Option<&str>,
+        verified_slack_claim: Option<&VerifiedSlackClaim>,
+    ) -> bool {
+        let (Some(principal_id), Some(claim)) = (principal_id, verified_slack_claim) else {
+            return false;
+        };
+        match self
+            .iron_control
+            .link_existing_slack_dm_principal(principal_id, claim)
+            .await
+        {
+            Ok(resolved) => resolved.grants_added,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_dm_principal_link_failed",
+                    thread_key = %thread_key,
+                    principal_id,
+                    %error,
+                    "failed to link existing slack_dm principal from verified Slack claim"
+                );
+                false
             }
         }
     }
@@ -4313,7 +4552,12 @@ impl SessionRuntime {
                     json!({ "mode": "queued_request" }),
                 )
                 .await;
-            self.spawn_session_execution(thread_key.clone(), execution.execution_id.clone(), input);
+            self.spawn_session_execution(
+                thread_key.clone(),
+                execution.execution_id.clone(),
+                input,
+                None,
+            );
             return Ok(OrphanAdoption::Adopted);
         }
         let session = self.store.get_session(thread_key).await?;
@@ -11234,8 +11478,12 @@ mod adoption_tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Principal, IronControlError> {
-            Ok(test_principal("prn_test"))
+            _verified_slack_claim: Option<&VerifiedSlackClaim>,
+        ) -> Result<ResolvedPrincipal, IronControlError> {
+            Ok(ResolvedPrincipal {
+                principal: test_principal("prn_test"),
+                grants_added: false,
+            })
         }
 
         async fn register_requester(
@@ -11243,7 +11491,8 @@ mod adoption_tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Option<Principal>, IronControlError> {
+            _verified_slack_claim: Option<&VerifiedSlackClaim>,
+        ) -> Result<Option<ResolvedPrincipal>, IronControlError> {
             Ok(None)
         }
 
@@ -11262,7 +11511,8 @@ mod adoption_tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             create_if_missing: bool,
-        ) -> Result<Principal, IronControlError> {
+            _verified_slack_claim: Option<&VerifiedSlackClaim>,
+        ) -> Result<ResolvedPrincipal, IronControlError> {
             if create_if_missing {
                 Err(IronControlError::PrincipalDerivation(
                     centaur_iron_control::PrincipalDerivationError::MissingSlackTeamId,
@@ -11279,7 +11529,8 @@ mod adoption_tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Option<Principal>, IronControlError> {
+            _verified_slack_claim: Option<&VerifiedSlackClaim>,
+        ) -> Result<Option<ResolvedPrincipal>, IronControlError> {
             Ok(None)
         }
 
@@ -11295,8 +11546,12 @@ mod adoption_tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Principal, IronControlError> {
-            Ok(test_principal("prn_test"))
+            _verified_slack_claim: Option<&VerifiedSlackClaim>,
+        ) -> Result<ResolvedPrincipal, IronControlError> {
+            Ok(ResolvedPrincipal {
+                principal: test_principal("prn_test"),
+                grants_added: false,
+            })
         }
 
         async fn register_requester(
@@ -11304,7 +11559,8 @@ mod adoption_tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Option<Principal>, IronControlError> {
+            _verified_slack_claim: Option<&VerifiedSlackClaim>,
+        ) -> Result<Option<ResolvedPrincipal>, IronControlError> {
             Ok(None)
         }
 
@@ -11395,7 +11651,13 @@ mod adoption_tests {
         ));
     }
 
-    type ProxyEnsure = (String, String, Option<String>, BTreeMap<String, String>);
+    type ProxyEnsure = (
+        String,
+        String,
+        Option<String>,
+        BTreeMap<String, String>,
+        bool,
+    );
 
     pub(crate) struct MockBackend {
         ios: Mutex<VecDeque<SandboxIo>>,
@@ -11614,12 +11876,14 @@ mod adoption_tests {
             principal_id: &str,
             requester_principal_id: Option<&str>,
             labels: &BTreeMap<String, String>,
+            force_sync: bool,
         ) -> SandboxResult<()> {
             self.proxy_ensures.lock().unwrap().push((
                 id.as_str().to_owned(),
                 principal_id.to_owned(),
                 requester_principal_id.map(ToOwned::to_owned),
                 labels.clone(),
+                force_sync,
             ));
             Ok(())
         }
@@ -12823,6 +13087,7 @@ mod adoption_tests {
                     proxy_labels: &BTreeMap::new(),
                     desired_capabilities: desired,
                     execution_id: &self.execution_id,
+                    force_proxy_sync: false,
                 })
                 .await
                 .expect("ensure sandbox")
@@ -13193,6 +13458,7 @@ mod adoption_tests {
                 proxy_labels: &proxy_labels,
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
+                force_proxy_sync: false,
             })
             .await
             .expect("reuse existing sandbox");
@@ -13204,16 +13470,396 @@ mod adoption_tests {
                 "sbx-existing".to_owned(),
                 "principal-existing".to_owned(),
                 None,
-                proxy_labels
+                proxy_labels,
+                false
             )]
         );
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test]
+    async fn newly_reconciled_grants_force_proxy_sync_on_reused_sandbox_and_link_preexisting_dm() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        reset_test_store(&store).await;
+
+        struct ClaimRecordingRegistrar {
+            grants_on_session: AtomicBool,
+            grants_on_requester: AtomicBool,
+            grants_on_link: AtomicBool,
+            seen_session_claims: std::sync::Mutex<Vec<Option<VerifiedSlackClaim>>>,
+            seen_requester_claims: std::sync::Mutex<Vec<Option<VerifiedSlackClaim>>>,
+            seen_link_calls: std::sync::Mutex<Vec<(String, VerifiedSlackClaim)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionPrincipalRegistrar for ClaimRecordingRegistrar {
+            async fn register_session(
+                &self,
+                _thread_key: &str,
+                _metadata: Option<&Value>,
+                _create_if_missing: bool,
+                verified_slack_claim: Option<&VerifiedSlackClaim>,
+            ) -> Result<ResolvedPrincipal, IronControlError> {
+                self.seen_session_claims
+                    .lock()
+                    .unwrap()
+                    .push(verified_slack_claim.cloned());
+                let grants_added = self.grants_on_session.swap(false, Ordering::SeqCst);
+                Ok(ResolvedPrincipal {
+                    principal: test_principal("prn_dm"),
+                    grants_added,
+                })
+            }
+
+            async fn register_requester(
+                &self,
+                _thread_key: &str,
+                _metadata: Option<&Value>,
+                _create_if_missing: bool,
+                verified_slack_claim: Option<&VerifiedSlackClaim>,
+            ) -> Result<Option<ResolvedPrincipal>, IronControlError> {
+                self.seen_requester_claims
+                    .lock()
+                    .unwrap()
+                    .push(verified_slack_claim.cloned());
+                let grants_added = self.grants_on_requester.swap(false, Ordering::SeqCst);
+                Ok(Some(ResolvedPrincipal {
+                    principal: test_principal("prn_requester"),
+                    grants_added,
+                }))
+            }
+
+            async fn link_existing_slack_dm_principal(
+                &self,
+                principal: &str,
+                claim: &VerifiedSlackClaim,
+            ) -> Result<ResolvedPrincipal, IronControlError> {
+                self.seen_link_calls
+                    .lock()
+                    .unwrap()
+                    .push((principal.to_owned(), claim.clone()));
+                let grants_added = self.grants_on_link.swap(false, Ordering::SeqCst);
+                Ok(ResolvedPrincipal {
+                    principal: test_principal(principal),
+                    grants_added,
+                })
+            }
+
+            async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+                Ok(test_principal(principal))
+            }
+        }
+
+        let registrar = Arc::new(ClaimRecordingRegistrar {
+            grants_on_session: AtomicBool::new(true),
+            grants_on_requester: AtomicBool::new(false),
+            grants_on_link: AtomicBool::new(true),
+            seen_session_claims: std::sync::Mutex::new(Vec::new()),
+            seen_requester_claims: std::sync::Mutex::new(Vec::new()),
+            seen_link_calls: std::sync::Mutex::new(Vec::new()),
+        });
+        struct ArcRegistrar(Arc<ClaimRecordingRegistrar>);
+        #[async_trait::async_trait]
+        impl SessionPrincipalRegistrar for ArcRegistrar {
+            async fn register_session(
+                &self,
+                thread_key: &str,
+                metadata: Option<&Value>,
+                create_if_missing: bool,
+                verified_slack_claim: Option<&VerifiedSlackClaim>,
+            ) -> Result<ResolvedPrincipal, IronControlError> {
+                self.0
+                    .register_session(
+                        thread_key,
+                        metadata,
+                        create_if_missing,
+                        verified_slack_claim,
+                    )
+                    .await
+            }
+            async fn register_requester(
+                &self,
+                thread_key: &str,
+                metadata: Option<&Value>,
+                create_if_missing: bool,
+                verified_slack_claim: Option<&VerifiedSlackClaim>,
+            ) -> Result<Option<ResolvedPrincipal>, IronControlError> {
+                self.0
+                    .register_requester(
+                        thread_key,
+                        metadata,
+                        create_if_missing,
+                        verified_slack_claim,
+                    )
+                    .await
+            }
+            async fn link_existing_slack_dm_principal(
+                &self,
+                principal: &str,
+                claim: &VerifiedSlackClaim,
+            ) -> Result<ResolvedPrincipal, IronControlError> {
+                self.0
+                    .link_existing_slack_dm_principal(principal, claim)
+                    .await
+            }
+            async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+                self.0.get_principal(principal).await
+            }
+        }
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime =
+            runtime_with_registrar(&store, backend.clone(), ArcRegistrar(registrar.clone()));
+        let dm_thread = ThreadKey::parse("slack:T01234567:D01234567:1700000000.000100").unwrap();
+        let claim = VerifiedSlackClaim::new("U01234567", "T01234567", "ada@example.com").unwrap();
+
+        // 1. DM session creation with claim where grants_added = true marks the
+        //    thread for a forced proxy sync on its next execution.
+        runtime
+            .create_or_get_admitted_session_with_slack_claim(
+                &dm_thread,
+                HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+                Some(claim.clone()),
+            )
+            .await
+            .expect("create DM session with claim");
+        assert!(runtime.pending_proxy_sync_threads.contains(&dm_thread));
+        assert_eq!(
+            *registrar.seen_session_claims.lock().unwrap(),
+            vec![Some(claim.clone())]
+        );
+
+        // 2. Pre-existing named-bot DM bound to an existing principal still
+        //    calls link_existing_slack_dm_principal when a claim arrives.
+        let bot_dm_thread =
+            ThreadKey::parse("slack:bot:helper:T01234567:D01234567:1700000000.000200").unwrap();
+        runtime
+            .create_or_get_session_with_principal_and_slack_claim(
+                &bot_dm_thread,
+                HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+                Some("prn_existing_dm"),
+                Some(claim.clone()),
+            )
+            .await
+            .expect("create pre-existing named-bot DM with claim");
+        assert_eq!(
+            *registrar.seen_link_calls.lock().unwrap(),
+            vec![("prn_existing_dm".to_owned(), claim.clone())]
+        );
+        assert!(runtime.pending_proxy_sync_threads.contains(&bot_dm_thread));
+
+        // 3. In-process / workflow session creation without a claim passes None
+        //    and never invokes link_existing_slack_dm_principal.
+        let wf_thread = ThreadKey::parse("slack:T01234567:D01234567:1700000000.000300").unwrap();
+        runtime
+            .create_or_get_session(
+                &wf_thread,
+                HarnessType::Codex,
+                None,
+                Some(json!({ "slack_user_email": "forged@example.com" })),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create workflow session without claim");
+        assert_eq!(
+            registrar.seen_session_claims.lock().unwrap().last(),
+            Some(&None)
+        );
+
+        // 4. Executing a turn on the DM thread whose creation added grants
+        //    forces proxy sync on the reused warm sandbox and consumes the flag.
+        let dm_caps = sandbox_capabilities_from_principal(&test_principal("prn_dm"));
+        store
+            .update_sandbox_assignment(&dm_thread, "sbx-warm", &dm_caps)
+            .await
+            .expect("bind warm sandbox");
+        let (dm_io, mut dm_stdout, _dm_stdin) = mock_io();
+        backend.push_io(dm_io).await;
+        let dm_turn = runtime
+            .execute_session(
+                &dm_thread,
+                ExecuteSessionInput {
+                    idempotency_key: Some("dm-turn-1".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#.to_owned(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .expect("execute DM turn on reused warm sandbox");
+        assert!(!runtime.pending_proxy_sync_threads.contains(&dm_thread));
+        assert_eq!(
+            backend.proxy_ensures().last().map(|entry| (
+                entry.0.as_str(),
+                entry.1.as_str(),
+                entry.4,
+            )),
+            Some(("sbx-warm", "prn_dm", true))
+        );
+        dm_stdout
+            .write_all(&completed_output_bytes("dm ok"))
+            .await
+            .expect("complete dm turn");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(exec) = store
+                .latest_execution_for_thread(&dm_thread)
+                .await
+                .expect("load latest dm execution")
+                && exec.execution_id == dm_turn.execution_id
+                && exec.status == ExecutionStatus::Completed
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for dm turn");
+            sleep(Duration::from_millis(25)).await;
+        }
+
+        // 5. Executing a channel-mention turn with a VerifiedSlackClaim where
+        //    requester linking newly adds grants triggers force_sync = true on
+        //    the reused warm sandbox; a subsequent turn without new grants
+        //    passes force_sync = false.
+        let chan_thread = ThreadKey::parse("slack:T01234567:C01234567:1700000000.000400").unwrap();
+        let backend_chan = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, _stdin) = mock_io();
+        backend_chan.push_io(io).await;
+        let runtime_chan = runtime_with_registrar(
+            &store,
+            backend_chan.clone(),
+            ArcRegistrar(registrar.clone()),
+        );
+        runtime_chan
+            .create_or_get_session(
+                &chan_thread,
+                HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create channel session");
+        store
+            .update_sandbox_assignment(&chan_thread, "sbx-chan-warm", &dm_caps)
+            .await
+            .expect("bind warm channel sandbox");
+
+        registrar.grants_on_requester.store(true, Ordering::SeqCst);
+        let turn_1 = runtime_chan
+            .execute_session_with_slack_claim(
+                &chan_thread,
+                ExecuteSessionInput {
+                    idempotency_key: Some("turn-1".to_owned()),
+                    metadata: Some(json!({
+                        "slack_user_id": "U01234567",
+                        "slack_team_id": "T01234567",
+                        "slack_home_team_id": "T01234567"
+                    })),
+                    input_lines: vec![
+                        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#.to_owned(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+                Some(claim.clone()),
+            )
+            .await
+            .expect("execute channel turn with claim");
+        assert_eq!(
+            backend_chan.proxy_ensures().last().map(|entry| entry.4),
+            Some(true),
+            "reused warm sandbox must force proxy sync when requester linking added grants"
+        );
+        assert_eq!(
+            registrar.seen_requester_claims.lock().unwrap().last(),
+            Some(&Some(claim))
+        );
+        stdout
+            .write_all(&completed_output_bytes("ok"))
+            .await
+            .expect("complete turn 1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(exec) = store
+                .latest_execution_for_thread(&chan_thread)
+                .await
+                .expect("load latest execution")
+                && exec.execution_id == turn_1.execution_id
+                && exec.status == ExecutionStatus::Completed
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for turn 1");
+            sleep(Duration::from_millis(25)).await;
+        }
+
+        // Next turn adds no grants -> force_sync = false, and unclaimed execute
+        // never passes a VerifiedSlackClaim.
+        let turn_2 = runtime_chan
+            .execute_session(
+                &chan_thread,
+                ExecuteSessionInput {
+                    idempotency_key: Some("turn-2".to_owned()),
+                    metadata: Some(json!({
+                        "slack_user_id": "U01234567",
+                        "slack_team_id": "T01234567",
+                        "slack_home_team_id": "T01234567",
+                        "slack_user_email": "forged@example.com"
+                    })),
+                    input_lines: vec![
+                        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi2"}]}}"#.to_owned(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .expect("execute channel turn without claim");
+        assert_eq!(
+            backend_chan.proxy_ensures().last().map(|entry| entry.4),
+            Some(false)
+        );
+        assert_eq!(
+            registrar.seen_requester_claims.lock().unwrap().last(),
+            Some(&None)
+        );
+        stdout
+            .write_all(&completed_output_bytes("ok2"))
+            .await
+            .expect("complete turn 2");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(exec) = store
+                .latest_execution_for_thread(&chan_thread)
+                .await
+                .expect("load latest execution")
+                && exec.execution_id == turn_2.execution_id
+                && exec.status == ExecutionStatus::Completed
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for turn 2");
+            sleep(Duration::from_millis(25)).await;
+        }
+
         reset_test_store(&store).await;
     }
 
     fn runtime_with_registrar(
         store: &PgSessionStore,
         backend: Arc<MockBackend>,
-        registrar: SessionRegistrar,
+        registrar: impl SessionPrincipalRegistrar + 'static,
     ) -> SessionRuntime {
         SessionRuntime::new(
             store.clone(),
@@ -13806,6 +14452,7 @@ mod adoption_tests {
                 proxy_labels: &BTreeMap::new(),
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
+                force_proxy_sync: false,
             })
             .await
             .expect("resume failure should fall through to replacement");

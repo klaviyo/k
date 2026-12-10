@@ -15,6 +15,7 @@ mod registry;
 mod session;
 mod util;
 
+pub use centaur_console_db::VerifiedSlackClaim;
 pub use client::IronControlClient;
 pub use error::{IronControlError, Result};
 pub use models::{
@@ -23,8 +24,9 @@ pub use models::{
     GCP_ID_TOKEN_ALLOWED_HEADERS, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant, GrantSecret,
     Grantee, HmacSecretHeader, HmacSecretInput, IdentityInput, InjectConfig, OAuthTokenSecretInput,
     PgDsnSecretInput, PgDsnSettingInput, PgDsnSettingValueFromInput, Principal, PrincipalInput,
-    Proxy, ProxyInput, ReplaceConfig, RequestRule, Role, SECRET_TYPES, SecretRecord, SecretSource,
-    SlackChannelPermissionInput, StaticSecretInput, normalize_gcp_id_token_header,
+    Proxy, ProxyInput, ReplaceConfig, RequestRule, ResolvedPrincipal, Role, SECRET_TYPES,
+    SecretRecord, SecretSource, SlackChannelPermissionInput, StaticSecretInput,
+    normalize_gcp_id_token_header,
 };
 pub use principal::{
     PrincipalDerivationError, PrincipalRef, derive_principal, derive_slack_requester_principal,

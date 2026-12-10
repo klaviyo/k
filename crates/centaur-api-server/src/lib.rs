@@ -119,9 +119,13 @@ mod tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<centaur_iron_control::Principal, centaur_iron_control::IronControlError>
+            _verified_slack_claim: Option<&centaur_session_runtime::VerifiedSlackClaim>,
+        ) -> Result<centaur_iron_control::ResolvedPrincipal, centaur_iron_control::IronControlError>
         {
-            Ok(test_principal("prn_test"))
+            Ok(centaur_iron_control::ResolvedPrincipal {
+                principal: test_principal("prn_test"),
+                grants_added: false,
+            })
         }
 
         async fn register_requester(
@@ -129,8 +133,11 @@ mod tests {
             _thread_key: &str,
             _metadata: Option<&Value>,
             _create_if_missing: bool,
-        ) -> Result<Option<centaur_iron_control::Principal>, centaur_iron_control::IronControlError>
-        {
+            _verified_slack_claim: Option<&centaur_session_runtime::VerifiedSlackClaim>,
+        ) -> Result<
+            Option<centaur_iron_control::ResolvedPrincipal>,
+            centaur_iron_control::IronControlError,
+        > {
             Ok(None)
         }
 

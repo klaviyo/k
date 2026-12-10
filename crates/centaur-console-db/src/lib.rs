@@ -33,6 +33,7 @@ pub mod validation;
 pub mod write;
 
 pub use api_clients::{ApiClient, ApiClientPrincipal, api_client_principals, find_api_client};
+pub use areas::principals::VerifiedSlackClaim;
 pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
 pub use config::{REDACTED, SecretValues, Subject, build_config};
 pub use credentials::{SlackChannels, slack_channels};
@@ -41,10 +42,13 @@ pub use errors::FieldErrors;
 pub use migrations::{migrate, rails_versions};
 pub use oid::{decode_oid, oid};
 pub use principals::{Principal, effective_config, find_principal, find_principal_by_foreign_id};
-pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
+pub use sandbox::{
+    ConsoleProxy, find_console_proxy, slack_bot_home_team, slack_bot_home_team_conn,
+};
 pub use setup_error::SetupError;
 pub use ssh_keys::{SshKey, ssh_keys};
 pub use users::{
     ConsoleUser, ConsoleUserStatus, SYSTEM_USER_EMAIL, find_console_api_key,
-    find_console_password_user_by_email, find_console_user, system_user_id,
+    find_console_password_user_by_email, find_console_user, lock_user_for_reconciliation,
+    sso_email_allowed, sso_email_allowed_for_domains, sso_email_domains_from_env, system_user_id,
 };

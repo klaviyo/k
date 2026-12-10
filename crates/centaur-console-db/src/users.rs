@@ -1,4 +1,4 @@
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::Result;
 
@@ -121,6 +121,58 @@ pub async fn find_console_api_key(
     };
     let key_id = row.try_get("api_key_id")?;
     Ok(Some((key_id, console_user(&row)?)))
+}
+
+/// Reads `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` as a normalized (trimmed,
+/// lowercased, non-empty) domain list.
+pub fn sso_email_domains_from_env() -> Vec<String> {
+    std::env::var("CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS")
+        .unwrap_or_default()
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// Whether `email` is permitted by an explicit SSO domain allowlist.
+/// An empty allowlist admits any email.
+pub fn sso_email_allowed_for_domains(email: Option<&str>, domains: &[String]) -> bool {
+    if domains.is_empty() {
+        return true;
+    }
+    // An address without `@` is compared verbatim and a domain list can admit
+    // it.
+    let email = email.unwrap_or_default().trim().to_ascii_lowercase();
+    let domain = email
+        .split_once('@')
+        .map_or(email.as_str(), |(_, domain)| domain);
+    domains
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(domain))
+}
+
+/// Whether `email` is permitted by `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`.
+pub fn sso_email_allowed(email: Option<&str>) -> bool {
+    let domains = sso_email_domains_from_env();
+    sso_email_allowed_for_domains(email, &domains)
+}
+
+/// Acquire a row-level `FOR UPDATE` lock on `users` for `user_id` to serialize
+/// `slack_dm` -> `console_user_id` linking and OAuth credential connects with
+/// credential reconciliation (preventing PostgreSQL READ COMMITTED write-skew).
+///
+/// Returns `Ok(Some(true))` if the locked user is active, `Ok(Some(false))` if
+/// pending/disabled, or `Ok(None)` if the user row does not exist.
+pub async fn lock_user_for_reconciliation(
+    conn: &mut PgConnection,
+    user_id: i64,
+) -> Result<Option<bool>> {
+    Ok(
+        sqlx::query_scalar("SELECT status = 'active' FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
 }
 
 fn console_user(row: &sqlx::postgres::PgRow) -> Result<ConsoleUser> {

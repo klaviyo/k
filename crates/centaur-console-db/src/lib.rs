@@ -46,5 +46,5 @@ pub use setup_error::SetupError;
 pub use ssh_keys::{SshKey, ssh_keys};
 pub use users::{
     ConsoleUser, ConsoleUserStatus, SYSTEM_USER_EMAIL, find_console_api_key,
-    find_console_password_user_by_email, find_console_user, system_user_id,
+    find_console_password_user_by_email, find_console_user, sso_email_allowed, system_user_id,
 };

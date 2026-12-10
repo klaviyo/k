@@ -19,7 +19,10 @@ use std::{
 
 pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
-use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
+use centaur_iron_control::{
+    IronControlError, Principal, SessionRegistrar, SlackLinkOutcome, VERIFIED_SLACK_LINK_LABEL,
+    VerifiedSlackClaim,
+};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
     SandboxBackend, SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile,
@@ -126,6 +129,15 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
         create_if_missing: bool,
     ) -> Result<Option<Principal>, IronControlError>;
 
+    async fn link_verified_slack_user(
+        &self,
+        _principal: &str,
+        _claim: &VerifiedSlackClaim,
+        _allowed_domains: &str,
+    ) -> Result<SlackLinkOutcome, IronControlError> {
+        Ok(SlackLinkOutcome::Unchanged)
+    }
+
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
 }
 
@@ -147,6 +159,15 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
         create_if_missing: bool,
     ) -> Result<Option<Principal>, IronControlError> {
         SessionRegistrar::resolve_requester(self, thread_key, metadata, create_if_missing).await
+    }
+
+    async fn link_verified_slack_user(
+        &self,
+        principal: &str,
+        claim: &VerifiedSlackClaim,
+        allowed_domains: &str,
+    ) -> Result<SlackLinkOutcome, IronControlError> {
+        SessionRegistrar::link_verified_slack_user(self, principal, claim, allowed_domains).await
     }
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
@@ -738,6 +759,7 @@ struct EnsureSessionSandboxRequest<'a> {
     existing_sandbox_capabilities: Option<&'a SessionSandboxCapabilities>,
     iron_control_principal: Option<&'a str>,
     requester_principal: Option<&'a str>,
+    slack_link_revision: Option<&'a str>,
     proxy_labels: &'a BTreeMap<String, String>,
     desired_capabilities: &'a SessionSandboxCapabilities,
     execution_id: &'a str,
@@ -2198,20 +2220,27 @@ impl SessionRuntime {
                     .await;
                 return Err(error);
             }
-            let requester_principal_id = self
+            let requester_principal = self
                 .resolve_requester_principal(thread_key, requester_metadata.as_ref())
                 .await;
-            let desired_capabilities = match self
-                .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
+            let session_principal = match self
+                .load_session_principal(session.iron_control_principal.as_deref())
                 .await
             {
-                Ok(capabilities) => capabilities,
+                Ok(principal) => principal,
                 Err(error) => {
                     self.record_execution_failure(thread_key, &execution.execution_id, &error)
                         .await;
                     return Err(error);
                 }
             };
+
+            let desired_capabilities = session_principal.as_ref()
+                .map(sandbox_capabilities_from_principal)
+                .unwrap_or_else(SessionSandboxCapabilities::default_enabled);
+            let slack_link_revision = requester_principal.as_ref().or(session_principal.as_ref())
+                .and_then(|actor| actor.labels.get(VERIFIED_SLACK_LINK_LABEL))
+                .map(String::as_str);
 
             let sandbox_id = match self
                 .ensure_session_sandbox(EnsureSessionSandboxRequest {
@@ -2221,7 +2250,8 @@ impl SessionRuntime {
                     existing_sandbox_id: session.sandbox_id.as_deref(),
                     existing_sandbox_capabilities: session.sandbox_capabilities.as_ref(),
                     iron_control_principal: session.iron_control_principal.as_deref(),
-                    requester_principal: requester_principal_id.as_deref(),
+                    requester_principal: requester_principal.as_ref().map(|principal| principal.id.as_str()),
+                    slack_link_revision,
                     proxy_labels: &session.proxy_labels,
                     desired_capabilities: &desired_capabilities,
                     execution_id: &execution.execution_id,
@@ -2316,6 +2346,51 @@ impl SessionRuntime {
             );
         }
         result
+    }
+
+    /// Apply live Slack ingress evidence before handing a turn to the queue.
+    /// The driver and recovery only read the resulting principal state.
+    pub async fn link_slack_ingress_requester(
+        &self,
+        thread_key: &ThreadKey,
+        metadata: Option<&Value>,
+        claim: &VerifiedSlackClaim,
+        allowed_domains: &str,
+    ) -> Result<(), SessionRuntimeError> {
+        let principal = if thread_key.is_slack_dm() {
+            self.store
+                .get_session(thread_key)
+                .await?
+                .iron_control_principal
+        } else {
+            self.resolve_requester_principal(thread_key, metadata)
+                .await
+                .map(|principal| principal.id)
+        };
+        if let Some(principal) = principal {
+            self.link_slack_ingress_principal(&principal, claim, allowed_domains)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn link_slack_ingress_principal(
+        &self,
+        principal: &str,
+        claim: &VerifiedSlackClaim,
+        allowed_domains: &str,
+    ) -> Result<(), SessionRuntimeError> {
+        let outcome = self
+            .iron_control
+            .link_verified_slack_user(principal, claim, allowed_domains)
+            .await?;
+        if outcome == SlackLinkOutcome::Conflict {
+            warn!(
+                principal_id = principal,
+                "Slack identity matches a different Console user; preserving existing link"
+            );
+        }
+        Ok(())
     }
 
     /// Persist an execution request and return before sandbox provisioning or
@@ -2710,7 +2785,10 @@ impl SessionRuntime {
                 return None;
             }
         };
-        let requester = self.resolve_requester_principal(thread_key, metadata).await;
+        let requester = self
+            .resolve_requester_principal(thread_key, metadata)
+            .await
+            .map(|principal| principal.id);
         let grant = TurnGrant {
             principal: principal.to_owned(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
@@ -3414,6 +3492,7 @@ impl SessionRuntime {
             existing_sandbox_capabilities,
             iron_control_principal,
             requester_principal,
+            slack_link_revision,
             proxy_labels,
             desired_capabilities,
             execution_id,
@@ -3489,6 +3568,7 @@ impl SessionRuntime {
                                         principal_id,
                                         requester_principal,
                                         proxy_labels,
+                                        slack_link_revision,
                                     )
                                     .await?;
                             }
@@ -3545,6 +3625,7 @@ impl SessionRuntime {
                                                 principal_id,
                                                 requester_principal,
                                                 proxy_labels,
+                                                slack_link_revision,
                                             )
                                             .await?;
                                     }
@@ -3826,7 +3907,7 @@ impl SessionRuntime {
         &self,
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
-    ) -> Option<String> {
+    ) -> Option<Principal> {
         match self
             .iron_control
             .register_requester(
@@ -3836,7 +3917,7 @@ impl SessionRuntime {
             )
             .await
         {
-            Ok(principal) => principal.map(|principal| principal.id),
+            Ok(principal) => principal,
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -3854,11 +3935,22 @@ impl SessionRuntime {
         &self,
         iron_control_principal: Option<&str>,
     ) -> Result<SessionSandboxCapabilities, SessionRuntimeError> {
-        let Some(principal_id) = iron_control_principal else {
-            return Ok(SessionSandboxCapabilities::default_enabled());
-        };
-        let principal = self.iron_control.get_principal(principal_id).await?;
-        Ok(sandbox_capabilities_from_principal(&principal))
+        Ok(self
+            .load_session_principal(iron_control_principal)
+            .await?
+            .as_ref()
+            .map(sandbox_capabilities_from_principal)
+            .unwrap_or_else(SessionSandboxCapabilities::default_enabled))
+    }
+
+    async fn load_session_principal(
+        &self,
+        principal: Option<&str>,
+    ) -> Result<Option<Principal>, SessionRuntimeError> {
+        match principal {
+            Some(id) => Ok(Some(self.iron_control.get_principal(id).await?)),
+            None => Ok(None),
+        }
     }
 
     async fn record_sandbox_ready(&self, observation: SandboxReadyObservation<'_>) {
@@ -11395,7 +11487,13 @@ mod adoption_tests {
         ));
     }
 
-    type ProxyEnsure = (String, String, Option<String>, BTreeMap<String, String>);
+    type ProxyEnsure = (
+        String,
+        String,
+        Option<String>,
+        BTreeMap<String, String>,
+        Option<String>,
+    );
 
     pub(crate) struct MockBackend {
         ios: Mutex<VecDeque<SandboxIo>>,
@@ -11614,12 +11712,14 @@ mod adoption_tests {
             principal_id: &str,
             requester_principal_id: Option<&str>,
             labels: &BTreeMap<String, String>,
+            slack_link_revision: Option<&str>,
         ) -> SandboxResult<()> {
             self.proxy_ensures.lock().unwrap().push((
                 id.as_str().to_owned(),
                 principal_id.to_owned(),
                 requester_principal_id.map(ToOwned::to_owned),
                 labels.clone(),
+                slack_link_revision.map(ToOwned::to_owned),
             ));
             Ok(())
         }
@@ -12820,6 +12920,7 @@ mod adoption_tests {
                     existing_sandbox_capabilities: session.sandbox_capabilities.as_ref(),
                     iron_control_principal: None,
                     requester_principal: None,
+                    slack_link_revision: None,
                     proxy_labels: &BTreeMap::new(),
                     desired_capabilities: desired,
                     execution_id: &self.execution_id,
@@ -13190,6 +13291,7 @@ mod adoption_tests {
                 existing_sandbox_capabilities: None,
                 iron_control_principal: Some("principal-existing"),
                 requester_principal: None,
+                slack_link_revision: Some("fixture-revision"),
                 proxy_labels: &proxy_labels,
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
@@ -13204,7 +13306,8 @@ mod adoption_tests {
                 "sbx-existing".to_owned(),
                 "principal-existing".to_owned(),
                 None,
-                proxy_labels
+                proxy_labels,
+                Some("fixture-revision".to_owned()),
             )]
         );
         reset_test_store(&store).await;
@@ -13243,6 +13346,131 @@ mod adoption_tests {
             )
             .await
             .expect("execute session")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_slack_claim_links_preapproved_and_existing_named_dm_principals() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, pool)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let team = format!("T{}", unique.to_uppercase());
+        let user = format!("U{}", unique.to_uppercase());
+        let email = format!("{unique}@example.com");
+        let owner: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, status, created_at, updated_at) \
+             VALUES ($1, 'active', now(), now()) RETURNING id",
+        )
+        .bind(&email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_identities (provider, user_id, subject, email, email_verified, created_at, updated_at) \
+             VALUES ('google', $1, $2, $3, true, now(), now())",
+        )
+        .bind(owner).bind(&unique).bind(&email).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+             VALUES ($1, 'C000000000', 'general', 'U000000000', now(), now())",
+        )
+        .bind(&team).execute(&pool).await.unwrap();
+
+        let dm = ThreadKey::parse(format!("slack:{team}:D000000000:")).unwrap();
+        let named = ThreadKey::parse(format!("slack:bot:assistant:{team}:D000000000:")).unwrap();
+        let metadata = json!({
+            "slack_team_id": team,
+            "slack_home_team_id": team,
+            "slack_user_id": user,
+            "slack_user_email": email
+        });
+        let approved = registrar
+            .register_session(dm.as_str(), Some(&metadata))
+            .await
+            .unwrap();
+        let read_link = || async {
+            let id = centaur_console_db::decode_oid("prn", &approved.id).unwrap();
+            centaur_console_db::find_principal(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .console_user_id
+        };
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with_registrar(&store, backend, registrar)
+            .with_session_principal_admission(SessionPrincipalAdmission::Preapproved);
+        let standard = runtime
+            .create_or_get_admitted_session(
+                &dm,
+                HarnessType::Codex,
+                None,
+                Some(metadata.clone()),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+        let pinned = runtime
+            .create_or_get_session_with_principal(
+                &named,
+                HarnessType::Codex,
+                None,
+                Some(metadata.clone()),
+                HarnessConflictPolicy::Reject,
+                Some(&approved.id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            standard.session.iron_control_principal.as_deref(),
+            Some(approved.id.as_str())
+        );
+        assert_eq!(
+            pinned.session.iron_control_principal.as_deref(),
+            Some(approved.id.as_str())
+        );
+        assert_eq!(
+            read_link().await,
+            None,
+            "raw session metadata cannot establish a link"
+        );
+
+        let claim = VerifiedSlackClaim {
+            slack_user_id: user,
+            slack_team_id: team,
+            slack_user_email: email,
+        };
+        runtime
+            .link_slack_ingress_principal(&approved.id, &claim, "example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_link().await,
+            Some(owner),
+            "create admission links the preapproved DM"
+        );
+        let id = centaur_console_db::decode_oid("prn", &approved.id).unwrap();
+        sqlx::query(
+            "UPDATE principals SET console_user_id = NULL, labels = labels - $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(VERIFIED_SLACK_LINK_LABEL)
+        .execute(&pool)
+        .await
+        .unwrap();
+        runtime
+            .link_slack_ingress_requester(&named, Some(&metadata), &claim, "example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_link().await,
+            Some(owner),
+            "execute admission links the existing named DM"
+        );
+        reset_test_store(&store).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13803,6 +14031,7 @@ mod adoption_tests {
                 existing_sandbox_capabilities: None,
                 iron_control_principal: None,
                 requester_principal: None,
+                slack_link_revision: None,
                 proxy_labels: &BTreeMap::new(),
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,

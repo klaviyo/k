@@ -78,6 +78,24 @@ impl IronControlClient {
         principal_from_row(view.row)
     }
 
+    pub async fn link_verified_slack_user(
+        &self,
+        principal: &str,
+        claim: &crate::VerifiedSlackClaim,
+        allowed_domains: &str,
+    ) -> Result<centaur_console_db::areas::principals::SlackLinkOutcome> {
+        centaur_console_db::areas::principals::link_verified_slack_user(
+            &self.pool,
+            principal,
+            &claim.slack_user_id,
+            &claim.slack_team_id,
+            &claim.slack_user_email,
+            allowed_domains,
+        )
+        .await
+        .map_err(|error| principal_error("link verified Slack user", error))
+    }
+
     /// Upsert a role by ``foreign_id``.
     pub async fn upsert_role(&self, input: &IdentityInput) -> Result<Role> {
         let operator = self.operator_id().await?;

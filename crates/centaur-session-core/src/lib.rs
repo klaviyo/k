@@ -337,19 +337,7 @@ impl ThreadKey {
                     .map(ToOwned::to_owned),
             });
         }
-        let parts = key.split(':').collect::<Vec<_>>();
-        let (channel_id, thread_ts) = match parts.as_slice() {
-            ["slack", channel_id, thread_ts] => (*channel_id, *thread_ts),
-            ["slack", _team_id, channel_id, thread_ts] => (*channel_id, *thread_ts),
-            ["slack", "bot", _bot_slug, channel_id, thread_ts] => (*channel_id, *thread_ts),
-            ["slack", "bot", _bot_slug, _team_id, channel_id, thread_ts] => {
-                (*channel_id, *thread_ts)
-            }
-            [channel_id, thread_ts] if is_slack_conversation_id(channel_id) => {
-                (*channel_id, *thread_ts)
-            }
-            _ => return None,
-        };
+        let (channel_id, thread_ts) = slack_thread_parts(key)?;
         if channel_id.is_empty() || thread_ts.is_empty() {
             return None;
         }
@@ -367,14 +355,25 @@ impl ThreadKey {
         (!slug.is_empty()).then_some(slug)
     }
 
-    /// Whether this thread key addresses a Slack 1:1 direct message (`D...`).
+    /// Whether this key addresses a Slack DM, including DMs without a
+    /// thread timestamp.
     pub fn is_slack_dm(&self) -> bool {
-        matches!(
-            self.chat_destination(),
-            Some(ChatDestination::Slack { ref channel_id, .. })
-                if channel_id.starts_with('D')
-        )
+        slack_thread_parts(self.as_str()).is_some_and(|(channel_id, _)| channel_id.starts_with('D'))
     }
+}
+
+fn slack_thread_parts(key: &str) -> Option<(&str, &str)> {
+    let parts = key.split(':').collect::<Vec<_>>();
+    Some(match parts.as_slice() {
+        ["slack", channel_id, thread_ts] => (*channel_id, *thread_ts),
+        ["slack", _team_id, channel_id, thread_ts] => (*channel_id, *thread_ts),
+        ["slack", "bot", _bot_slug, channel_id, thread_ts] => (*channel_id, *thread_ts),
+        ["slack", "bot", _bot_slug, _team_id, channel_id, thread_ts] => (*channel_id, *thread_ts),
+        [channel_id, thread_ts] if is_slack_conversation_id(channel_id) => {
+            (*channel_id, *thread_ts)
+        }
+        _ => return None,
+    })
 }
 
 /// Slack conversation ids start with `C` (channel), `D` (DM), or `G` (group).
@@ -870,6 +869,12 @@ mod tests {
                 .unwrap()
                 .is_slack_dm()
         );
+
+        for key in ["slack:D123:", "slack:T1:D123:", "slack:bot:assistant:D123:"] {
+            let dm = ThreadKey::parse(key).unwrap();
+            assert!(dm.is_slack_dm());
+            assert!(dm.chat_destination().is_none());
+        }
 
         let discord = ThreadKey::parse("discord:111:222:333")
             .unwrap()

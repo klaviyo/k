@@ -631,17 +631,10 @@ fn decode_claims(id_token: &str) -> Result<Map<String, Value>, ()> {
 }
 
 fn sso_email_allowed(email: Option<&str>) -> bool {
-    let domains = env_list("SSO_EMAIL_DOMAINS");
-    if domains.is_empty() {
-        return true;
-    }
-    // An address without `@` is compared verbatim and a domain list can admit
-    // it.
-    let email = email.unwrap_or_default().trim().to_ascii_lowercase();
-    let domain = email
-        .split_once('@')
-        .map_or(email.as_str(), |(_, domain)| domain);
-    domains.iter().any(|allowed| allowed == domain)
+    centaur_console_db::sso_email_allowed(
+        email,
+        &console_env("SSO_EMAIL_DOMAINS").unwrap_or_default(),
+    )
 }
 
 fn bootstrap_admin(email: &str) -> bool {

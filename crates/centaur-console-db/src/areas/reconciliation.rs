@@ -86,6 +86,7 @@ struct Principal {
     slack_team_id: Option<String>,
     slack_email: Option<String>,
     console_user_id: Option<i64>,
+    verified_slack_owner_id: Option<i64>,
     created_by_id: i64,
 }
 
@@ -183,7 +184,11 @@ const CREDENTIAL_QUERY: &str = "SELECT c.id, c.created_by_id, c.provider_subject
      LEFT JOIN static_secrets s ON s.broker_credential_id = c.id";
 
 const PRINCIPAL_PROJECTION: &str = "SELECT id, kind, labels, slack_user_id, slack_team_id, slack_email, \
-            console_user_id, created_by_id";
+            console_user_id, created_by_id, \
+            CASE WHEN kind = 'slack_dm' AND jsonb_typeof(labels -> 'verified_slack_link') = 'string' \
+                AND EXISTS (SELECT 1 FROM slack_bot_channels sb WHERE sb.team_id = principals.slack_team_id) \
+                AND EXISTS (SELECT 1 FROM users u WHERE u.id = principals.console_user_id AND u.status = 'active') \
+            THEN console_user_id END AS verified_slack_owner_id";
 
 async fn load_principal(conn: &mut PgConnection, id: i64) -> Result<Option<Principal>> {
     Ok(sqlx::query_as::<_, Principal>(sqlx::AssertSqlSafe(format!(
@@ -262,10 +267,13 @@ async fn owner_matches(
     principal: &Principal,
     credential: &Credential,
 ) -> Result<bool> {
-    let Some(identity) = principal.slack_identity() else {
+    let Some(owner_id) = credential.created_by_id else {
         return Ok(false);
     };
-    let Some(owner_id) = credential.created_by_id else {
+    if principal.verified_slack_owner_id == Some(owner_id) {
+        return Ok(true);
+    }
+    let Some(identity) = principal.slack_identity() else {
         return Ok(false);
     };
     Ok(owner_slack_identity(conn, owner_id).await?.as_ref() == Some(&identity))
@@ -296,6 +304,11 @@ async fn matching_credential(
     }
     if credential.provider == SLACK_PROVIDER && !slack_team_matches(principal, credential) {
         return Ok(false);
+    }
+    if credential.created_by_id.is_some()
+        && credential.created_by_id == principal.verified_slack_owner_id
+    {
+        return Ok(true);
     }
     let emails = principal_emails(conn, principal).await?;
     if principal.console_user() {
@@ -373,18 +386,20 @@ async fn update_labels(
     if updates.is_empty() {
         return Ok(());
     }
-    let mut labels = principal.labels.as_object().cloned().unwrap_or_default();
-    for (key, value) in updates {
-        labels.insert((*key).to_owned(), Value::String(value.clone()));
-    }
-    let labels = Value::Object(labels);
-    sqlx::query("UPDATE principals SET labels = $1, updated_at = $2 WHERE id = $3")
-        .bind(&labels)
-        .bind(now())
-        .bind(principal.id)
-        .execute(&mut *conn)
-        .await?;
-    principal.labels = labels;
+    let labels = updates
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), Value::String(value.clone())))
+        .collect::<serde_json::Map<_, _>>();
+    principal.labels = sqlx::query_scalar(
+        "UPDATE principals SET \
+         labels = (CASE WHEN jsonb_typeof(labels) = 'object' THEN labels ELSE '{}'::jsonb END) || $1, \
+         updated_at = $2 WHERE id = $3 RETURNING labels",
+    )
+    .bind(Value::Object(labels))
+    .bind(now())
+    .bind(principal.id)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -491,7 +506,7 @@ async fn credentials_for_principal(
         .fetch_all(&mut *conn)
         .await?;
 
-        if principal.console_user() {
+        if principal.console_user() || principal.verified_slack_owner_id.is_some() {
             let mut selected = Vec::new();
             for credential in &credentials {
                 if matching_credential(conn, principal, credential).await? {
@@ -530,24 +545,26 @@ async fn credentials_for_principal(
     Ok(dedupe(matched))
 }
 
-async fn apply_entry(conn: &mut PgConnection, principal: &mut Principal) -> Result<()> {
+async fn apply_entry(conn: &mut PgConnection, principal: &mut Principal) -> Result<bool> {
     if !principal.user_principal() {
-        return Ok(());
+        return Ok(false);
     }
     let credentials = credentials_for_principal(conn, principal).await?;
     if credentials.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut grants_added = false;
     for credential in &credentials {
-        grant_credential(conn, principal, credential).await?;
+        grants_added |= grant_credential(conn, principal, credential).await?;
     }
-    sync_provider_labels(conn, principal, &credentials).await
+    sync_provider_labels(conn, principal, &credentials).await?;
+    Ok(grants_added)
 }
 
-/// Grants matching OAuth-flow credentials to a user principal.
-pub async fn apply_for_principal(conn: &mut PgConnection, principal_id: i64) -> Result<()> {
+/// Grants matching OAuth-flow credentials and reports whether any grant was added.
+pub async fn apply_for_principal(conn: &mut PgConnection, principal_id: i64) -> Result<bool> {
     let Some(mut principal) = load_principal(conn, principal_id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     apply_entry(conn, &mut principal).await
 }

@@ -43,10 +43,9 @@ WITH candidate_grants AS (
 -- An owner-only app's token serves only its owner, through the owner's own
 -- direct grant, whichever principal the turn runs as. The owner is the
 -- requester (or the principal itself when there is none): a Console-user
--- principal of the connecting user, or a Slack principal whose user id and
--- team match the connecting user's single verified Slack identity. Keep in
--- step with PrincipalCredentialReconciliation#connection_owner? and
--- UserIdentity.unambiguous_slack_identity in Console.
+-- principal of the connecting user, a verified home-workspace Slack DM link,
+-- or a Slack principal matching the owner's single Slack sign-in identity.
+-- Keep this in sync with reconciliation::connection_owner_for.
 effective_grants AS (
     SELECT g.* FROM candidate_grants g
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
@@ -54,8 +53,14 @@ effective_grants AS (
     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
     LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
     WHERE oa.owner_only IS NOT TRUE OR (
-        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
+        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = bc.created_by_id AND u.status = 'active')
+        AND (
             (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
+            (actor.kind = 'slack_dm'
+                AND actor.console_user_id = bc.created_by_id
+                AND jsonb_typeof(actor.labels -> 'verified_slack_link') = 'string'
+                AND EXISTS (SELECT 1 FROM slack_bot_channels sb WHERE sb.team_id = actor.slack_team_id)) OR
             (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
                 SELECT 1 FROM user_identities ui
                 WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'

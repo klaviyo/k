@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool, Postgres};
 
 use crate::{Result, decode_oid};
 
@@ -34,11 +34,14 @@ pub async fn find_console_proxy(pool: &PgPool, oid: &str) -> Result<Option<Conso
 /// Whether `team_id` belongs to a workspace the Slack bot itself is in. Used
 /// to keep the console API's sandbox-delegated authority inside the bot's home
 /// workspace.
-pub async fn slack_bot_home_team(pool: &PgPool, team_id: &str) -> Result<bool> {
+pub async fn slack_bot_home_team<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    team_id: &str,
+) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)")
             .bind(team_id)
-            .fetch_one(pool)
+            .fetch_one(executor)
             .await?,
     )
 }

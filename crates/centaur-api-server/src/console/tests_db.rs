@@ -122,7 +122,8 @@ impl Fixture {
             "INSERT INTO principals \
                 (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
                  created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', $2, '{}', 'U12345678', $3, $4, $5, now(), now()) \
+             VALUES ($1, 'Example', $2, jsonb_build_object('verified_slack_link', 'fixture'), \
+                     'U12345678', $3, $4, $5, now(), now()) \
              RETURNING id",
         )
         .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))

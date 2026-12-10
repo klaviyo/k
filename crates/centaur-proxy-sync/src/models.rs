@@ -68,6 +68,11 @@ impl ProxyRecord {
         !self.suppress_console_delegate
             && self.fallback_principal_id.is_none()
             && self.principal_field("kind").as_str() == Some("slack_dm")
+            && self
+                .principal_field("labels")
+                .get(centaur_console_db::areas::principals::VERIFIED_SLACK_LINK_LABEL)
+                .and_then(Value::as_str)
+                .is_some()
             && self.slack_bot_home_team
             && self.console_user_admin
             && self.console_user_status.as_deref() == Some("active")
@@ -92,7 +97,9 @@ mod tests {
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
-            principal: Some(json!({ "id": 11, "kind": "slack_dm" })),
+            principal: Some(
+                json!({ "id": 11, "kind": "slack_dm", "labels": {"verified_slack_link": "fixture"} }),
+            ),
             console_user_email: Some("admin@example.com".to_owned()),
             console_user_id: Some(1),
             console_user_admin: true,

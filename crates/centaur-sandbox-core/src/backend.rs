@@ -91,6 +91,7 @@ pub trait SandboxBackend: Send + Sync {
         _principal_id: &str,
         _requester_principal_id: Option<&str>,
         _labels: &BTreeMap<String, String>,
+        _slack_link_revision: Option<&str>,
     ) -> SandboxResult<()> {
         Ok(())
     }

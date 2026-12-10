@@ -430,7 +430,7 @@ impl ApiAuthConfig {
             if spec.watch_signals {
                 capabilities.push(Capability::WatchSignals);
             }
-            if spec.identity == "slackbot" {
+            if spec.identity == SLACKBOT_IDENTITY {
                 capabilities.push(Capability::WorkflowsActions);
                 capabilities.push(Capability::SlackExternalTeamsRead);
                 capabilities.push(Capability::SlackBotsRead);
@@ -482,7 +482,7 @@ impl ApiAuthConfig {
         jwt_secret: impl Into<String>,
     ) -> Self {
         let callers = vec![static_caller(
-            "slackbot",
+            SLACKBOT_IDENTITY,
             CallerClass::Ingress,
             slack_key.into(),
             [
@@ -661,10 +661,12 @@ pub enum ApiAuthConfigError {
 /// touch. The platform scoping in `authorize_api_request` denies any
 /// `/api/session/*` call outside them, so a family missing here locks a bot
 /// out of its own sessions.
+pub(crate) const SLACKBOT_IDENTITY: &str = "slackbot";
+
 const INGRESS_SPECS: &[IngressSpec] = &[
     IngressSpec {
         env_var: "SLACKBOT_API_KEY",
-        identity: "slackbot",
+        identity: SLACKBOT_IDENTITY,
         platform_prefixes: &["slack:"],
         workflow_events: true,
         watch_signals: true,

@@ -36,3 +36,13 @@ pub use registry::{
 };
 pub use session::SessionRegistrar;
 pub use util::{managed_labels, slugify};
+
+pub use centaur_console_db::areas::principals::{SlackLinkOutcome, VERIFIED_SLACK_LINK_LABEL};
+
+/// Slack profile evidence from authenticated ingress. This type is never
+/// derived from the metadata of an internal or queued execution.
+pub struct VerifiedSlackClaim {
+    pub slack_user_id: String,
+    pub slack_team_id: String,
+    pub slack_user_email: String,
+}

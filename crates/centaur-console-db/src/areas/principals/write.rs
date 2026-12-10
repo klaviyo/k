@@ -11,7 +11,7 @@ use super::request::{PermissionWrite, PrincipalWrite, RoleWrite};
 use super::{
     PERMISSION_ATTRIBUTES, PRINCIPAL_COLUMNS, PRINCIPAL_RESERVED_PREFIX, PermissionPayload,
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
-    principal_defaults,
+    VERIFIED_SLACK_LINK_LABEL, principal_defaults,
 };
 use crate::areas::reconciliation;
 use crate::areas::secrets::Grantee;
@@ -181,27 +181,39 @@ impl PrincipalDraft {
         Ok(())
     }
 
-    /// Links the console user by Slack email, called only when the body carried
-    /// a `slack_email` key.
-    async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
-        if self.kind.as_deref() != Some("slack_dm") {
-            return Ok(());
+    // Ordinary writes cannot mint or copy evidence. Changing the linked
+    // identity invalidates prior evidence, including an explicit email clear.
+    fn preserve_verified_slack_link(&mut self, write: &PrincipalWrite) {
+        let original = self.original.as_ref();
+        let identity_changed = original.is_some_and(|row| {
+            self.kind.as_deref() != Some(row.kind.as_str())
+                || self.slack_user_id != row.slack_user_id
+                || self.slack_team_id != row.slack_team_id
+                || self.slack_email != row.slack_email
+        });
+        let cleared_email = write.slack_email == Some(None);
+        if (identity_changed || cleared_email)
+            && write.console_user_id.is_none()
+            && original.is_some_and(|row| row.kind == "slack_dm")
+        {
+            self.console_user_id = None;
         }
-        let Some(email) = self
-            .slack_email
-            .as_deref()
-            .map(str::trim)
-            .filter(|email| !email.is_empty())
-        else {
-            return Ok(());
-        };
-        self.console_user_id =
-            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 AND email <> $2")
-                .bind(email.to_lowercase())
-                .bind(crate::SYSTEM_USER_EMAIL)
-                .fetch_optional(conn)
-                .await?;
-        Ok(())
+        let labels = self
+            .labels
+            .as_object_mut()
+            .expect("principal labels are an object");
+        labels.remove(VERIFIED_SLACK_LINK_LABEL);
+        if !identity_changed
+            && !cleared_email
+            && let Some(row) = original
+            && self.console_user_id == row.console_user_id
+            && let Some(revision) = row
+                .labels
+                .get(VERIFIED_SLACK_LINK_LABEL)
+                .filter(|value| value.is_string())
+        {
+            labels.insert(VERIFIED_SLACK_LINK_LABEL.to_owned(), revision.clone());
+        }
     }
 
     fn apply_sandbox_repo_cache_label(&mut self) {
@@ -441,10 +453,8 @@ async fn persist_principal(
 ) -> Result<PrincipalRow> {
     draft.apply(write);
     draft.apply_defaults(conn).await?;
-    if write.slack_email.is_some() {
-        draft.link_console_user(conn).await?;
-    }
     draft.apply_sandbox_repo_cache_label();
+    draft.preserve_verified_slack_link(write);
     validate_principal(conn, &mut draft).await?;
     if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
         return Ok(draft.original.expect("existing principal"));
@@ -512,27 +522,150 @@ async fn upsert_principal_once(
     created_by: i64,
 ) -> Result<(PrincipalRow, bool)> {
     let mut tx = pool.begin().await?;
-    let (draft, was_new) = if identifier.starts_with(PRINCIPAL_RESERVED_PREFIX) {
-        let row = model::find_by_oid::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
-            .await?
+    let existing = if identifier.starts_with(PRINCIPAL_RESERVED_PREFIX) {
+        let id = crate::decode_oid(model::Principal::OID_PREFIX, identifier)
             .ok_or_else(model::Principal::not_found)?;
-        (PrincipalDraft::from_row(&row), false)
+        Some(
+            lock_principal(&mut tx, id)
+                .await?
+                .ok_or_else(model::Principal::not_found)?,
+        )
     } else {
-        match model::find_by_foreign_id::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
-            .await?
-        {
-            Some(row) => (PrincipalDraft::from_row(&row), false),
-            None => {
-                let mut draft = PrincipalDraft::new(Some(identifier.to_owned()), created_by);
-                draft.id = None;
-                (draft, true)
-            }
-        }
+        sqlx::query_as::<_, PrincipalRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE foreign_id = $1 FOR UPDATE"
+        )))
+        .bind(identifier)
+        .fetch_optional(&mut *tx)
+        .await?
+    };
+    let was_new = existing.is_none();
+    let draft = match existing {
+        Some(row) => PrincipalDraft::from_row(&row),
+        None => PrincipalDraft::new(Some(identifier.to_owned()), created_by),
     };
 
     let row = persist_principal(&mut tx, draft, write, was_new).await?;
     tx.commit().await?;
     Ok((row, was_new))
+}
+
+async fn lock_principal(conn: &mut PgConnection, id: i64) -> Result<Option<PrincipalRow>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlackLinkOutcome {
+    Unchanged,
+    Conflict,
+    Reconciled { grants_added: bool },
+}
+
+/// Links an existing principal using a Slack ingress claim and reconciles its
+/// credentials under the same Console user lock as OAuth connect.
+pub async fn link_verified_slack_user(
+    pool: &PgPool,
+    principal_oid: &str,
+    slack_user_id: &str,
+    slack_team_id: &str,
+    email: &str,
+    allowed_domains: &str,
+) -> Result<SlackLinkOutcome> {
+    let Some(id) = crate::decode_oid(model::Principal::OID_PREFIX, principal_oid) else {
+        return Ok(SlackLinkOutcome::Unchanged);
+    };
+    let email = email.trim();
+    if email.is_empty() {
+        return Ok(SlackLinkOutcome::Unchanged);
+    }
+    let mut tx = pool.begin().await?;
+    if !crate::slack_bot_home_team(&mut *tx, slack_team_id).await? {
+        return Ok(SlackLinkOutcome::Unchanged);
+    }
+    // Acquire the user lock first. OAuth connect also locks the user before
+    // it writes credentials or touches principals during reconciliation.
+    let candidates: Vec<i64> = sqlx::query_scalar(
+        "SELECT u.id FROM users u WHERE $3 AND u.status = 'active' AND lower(btrim(u.email)) <> $2 \
+         AND EXISTS (SELECT 1 FROM user_identities ui WHERE ui.user_id = u.id \
+             AND ui.provider IN ('okta', 'google', 'slack') AND ui.email_verified \
+             AND lower(btrim(ui.email)) = lower($1)) \
+         ORDER BY u.id LIMIT 2 FOR NO KEY UPDATE OF u",
+    )
+    .bind(email)
+    .bind(crate::SYSTEM_USER_EMAIL)
+    .bind(crate::sso_email_allowed(Some(email), allowed_domains))
+    .fetch_all(&mut *tx)
+    .await?;
+    let Some(row) = lock_principal(&mut tx, id).await? else {
+        return Ok(SlackLinkOutcome::Unchanged);
+    };
+    if row.kind != "slack_dm"
+        || row.slack_user_id.as_deref() != Some(slack_user_id)
+        || row.slack_team_id.as_deref() != Some(slack_team_id)
+    {
+        return Ok(SlackLinkOutcome::Unchanged);
+    }
+    let [user_id] = candidates.as_slice() else {
+        // Slack's verified profile email still serves existing email-based
+        // configuration for users who have not linked a Console account.
+        if row.console_user_id.is_none() && row.slack_email.as_deref() != Some(email) {
+            sqlx::query("UPDATE principals SET slack_email = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(email)
+                .bind(timestamp::now())
+                .execute(&mut *tx)
+                .await?;
+            reconciliation::apply_for_principal(&mut tx, id).await?;
+            tx.commit().await?;
+        }
+        return Ok(SlackLinkOutcome::Unchanged);
+    };
+    if row
+        .console_user_id
+        .is_some_and(|existing| existing != *user_id)
+    {
+        return Ok(SlackLinkOutcome::Conflict);
+    }
+    let link_changed = row.console_user_id.is_none()
+        || row
+            .labels
+            .get(VERIFIED_SLACK_LINK_LABEL)
+            .and_then(Value::as_str)
+            .is_none()
+        || row.slack_email.as_deref() != Some(email);
+    if link_changed {
+        sqlx::query(
+            "UPDATE principals SET console_user_id = $2, slack_email = $3, \
+             labels = (CASE WHEN jsonb_typeof(labels) = 'object' THEN labels ELSE '{}'::jsonb END) \
+                 || jsonb_build_object($4::text, gen_random_uuid()::text), \
+             updated_at = $5 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(email)
+        .bind(VERIFIED_SLACK_LINK_LABEL)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    let grants_added = reconciliation::apply_for_principal(&mut tx, id).await?;
+    if grants_added && !link_changed {
+        sqlx::query(
+            "UPDATE principals SET labels = labels || jsonb_build_object($2::text, gen_random_uuid()::text), \
+             updated_at = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(VERIFIED_SLACK_LINK_LABEL)
+        .bind(timestamp::now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(SlackLinkOutcome::Reconciled { grants_added })
 }
 
 pub async fn delete_principal(pool: &PgPool, view: &super::PrincipalView) -> Result<()> {

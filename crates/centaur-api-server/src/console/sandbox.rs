@@ -309,6 +309,9 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
+    if principal.kind == "slack_dm" && !verified_slack_link(&principal) {
+        return Ok(None);
+    }
     let Some(user_id) = principal.console_user_id else {
         return Ok(None);
     };
@@ -435,12 +438,21 @@ fn valid_codemode_claims(claims: &SandboxClaims) -> bool {
 
 /// The delegated-credential facts, kept pure so the complete rule is testable
 /// without a database.
+fn verified_slack_link(principal: &Principal) -> bool {
+    principal
+        .labels
+        .get(centaur_console_db::areas::principals::VERIFIED_SLACK_LINK_LABEL)
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+}
+
 fn sandbox_admin_allowed(
     principal: &Principal,
     home_slack_team: bool,
     user: Option<&ConsoleUser>,
 ) -> bool {
     principal.kind == "slack_dm"
+        && verified_slack_link(principal)
         && home_slack_team
         && user.is_some_and(|user| user.status == ConsoleUserStatus::Active && user.admin)
 }
@@ -582,7 +594,7 @@ mod tests {
             foreign_id: None,
             name: None,
             kind: kind.to_owned(),
-            labels: json!({}),
+            labels: json!({"verified_slack_link": "fixture"}),
             slack_user_id: None,
             slack_channel_id: None,
             slack_team_id: Some("T123".to_owned()),
@@ -689,6 +701,9 @@ mod tests {
             Some(&user(ConsoleUserStatus::Active, false))
         ));
         assert!(!sandbox_admin_allowed(&principal("slack_dm"), true, None));
+        let mut legacy = principal("slack_dm");
+        legacy.labels = json!({});
+        assert!(!sandbox_admin_allowed(&legacy, true, Some(&active_admin)));
     }
 
     #[test]

@@ -35,10 +35,10 @@ pub use request::{
     AssignRole, GrantWrite, PermissionSetWrite, PermissionWrite, PrincipalWrite, RoleWrite,
 };
 pub use write::{
-    assign_role, create_principal, create_role, delete_principal, delete_role,
-    delete_role_with_actor, destroy_slack_channel_permission, principal_roles_payload, remove_role,
-    replace_slack_channel_permissions, upsert_principal, upsert_role,
-    upsert_slack_channel_permission,
+    SlackLinkOutcome, assign_role, create_principal, create_role, delete_principal, delete_role,
+    delete_role_with_actor, destroy_slack_channel_permission, link_verified_slack_user,
+    principal_roles_payload, remove_role, replace_slack_channel_permissions, upsert_principal,
+    upsert_role, upsert_slack_channel_permission,
 };
 pub(crate) use write::{
     create_principal_in_tx, delete_principal_in_tx, replace_permissions_in_tx, validate_role_fields,
@@ -132,6 +132,10 @@ pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
 /// The model's opaque-id prefixes, which a `foreign_id` must not shadow.
 pub(crate) const PRINCIPAL_RESERVED_PREFIX: &str = "prn_";
 pub(crate) const ROLE_RESERVED_PREFIX: &str = "role_";
+
+/// Server-managed revision for a Slack DM link verified at ingress. Existing
+/// email-only links do not have this label and must be confirmed once.
+pub const VERIFIED_SLACK_LINK_LABEL: &str = "verified_slack_link";
 
 pub(crate) const SANDBOX_REPO_CACHE_VALUES: &[&str] = &["none", "public", "all"];
 

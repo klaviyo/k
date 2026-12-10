@@ -142,7 +142,7 @@ pub async fn find_oauth_app_by_slug(pool: &PgPool, slug: &str) -> Result<Option<
     .await?)
 }
 
-/// Serializes consents for a shared app, which may hold only one credential.
+/// Serializes consents when admission depends on the app's existing credentials.
 pub async fn lock_oauth_app_row(connection: &mut sqlx::PgConnection, slug: &str) -> Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM {} WHERE slug = $1 FOR UPDATE",

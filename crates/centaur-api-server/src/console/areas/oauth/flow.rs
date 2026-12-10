@@ -557,15 +557,23 @@ async fn upsert_credential(
         .begin()
         .await
         .map_err(|error| UpsertFailure::Internal("begin", error.to_string()))?;
-    if app.shared {
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| UpsertFailure::Internal("lock_user", error.to_string()))?;
+    // Owner-only connects for the same provider subject can come from
+    // different Console users, so they also need the app-level lock.
+    if app.shared || app.owner_only {
         lock_oauth_app_row(&mut tx, &app.slug)
             .await
             .map_err(|error| UpsertFailure::Internal("lock_app", error.to_string()))?;
-        if let Some(first) = first_credential_for_app(&mut tx, app.id).await?
-            && first.provider_subject.as_deref() != Some(subject.as_str())
-        {
-            return Err(UpsertFailure::AccountMismatch);
-        }
+    }
+    if app.shared
+        && let Some(first) = first_credential_for_app(&mut tx, app.id).await?
+        && first.provider_subject.as_deref() != Some(subject.as_str())
+    {
+        return Err(UpsertFailure::AccountMismatch);
     }
     let existing = credential_for_app_subject(&mut tx, app.id, &subject).await?;
     if let Some(existing) = &existing

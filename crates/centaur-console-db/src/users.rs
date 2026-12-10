@@ -133,3 +133,14 @@ fn console_user(row: &sqlx::postgres::PgRow) -> Result<ConsoleUser> {
         status: ConsoleUserStatus::from_db(&status),
     })
 }
+
+/// Applies the Console sign-in domain allowlist to an email address.
+pub fn sso_email_allowed(email: Option<&str>, domains: &str) -> bool {
+    let email = email.unwrap_or_default().trim();
+    let domain = email.split_once('@').map_or(email, |(_, domain)| domain);
+    let mut allowed = domains
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|value| !value.is_empty())
+        .peekable();
+    allowed.peek().is_none() || allowed.any(|value| value.eq_ignore_ascii_case(domain))
+}

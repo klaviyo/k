@@ -1000,6 +1000,17 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     .unwrap();
     let token = f.proxy(Some(principal), None, json!({})).await;
 
+    let legacy = f.sync(&token).await;
+    assert_eq!(
+        decode_sandbox_token(&legacy["secrets"][0])["console_delegate"],
+        false
+    );
+    sqlx::query("UPDATE principals SET labels = jsonb_build_object('verified_slack_link', 'fixture') WHERE id = $1")
+        .bind(principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
     let body = f.sync(&token).await;
     let claims = decode_sandbox_token(&body["secrets"][0]);
     assert_eq!(claims["console_delegate"], true);
@@ -2287,6 +2298,173 @@ async fn owner_only_credentials_follow_the_owner_and_stop_after_revocation() {
         .await
         .unwrap();
     assert!(secret_hosts(&f.sync(&dm).await).is_empty());
+}
+
+#[tokio::test]
+async fn verified_sso_slack_link_reconciles_and_serves_owner_credentials() {
+    use centaur_console_db::areas::principals::{
+        SlackLinkOutcome, VERIFIED_SLACK_LINK_LABEL, link_verified_slack_user,
+    };
+    use centaur_console_db::areas::reconciliation::{apply_for_credential, connection_owner};
+
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let email = format!("owner-{}@example.com", f.unique);
+    let user = format!("U{}", f.unique.to_uppercase());
+    let team = format!("T{}", f.unique.to_uppercase());
+    let actor = f.principal("slack-dm").await;
+    let actor_oid = centaur_console_db::oid("prn", actor);
+    let channel = f.principal("channel").await;
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'okta', $2, $3, true, now(), now())"
+    )
+    .bind(f.admin).bind(f.name("oidc")).bind(&email).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE principals SET kind = 'slack_dm', slack_user_id = $1, slack_team_id = $2, console_user_id = $3 WHERE id = $4")
+        .bind(&user).bind(&team).bind(f.admin).bind(actor).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U000000000', now(), now())",
+    )
+    .bind(&team).bind(f.name("catalog")).execute(&f.pool).await.unwrap();
+
+    let app = f.oauth_app("owner-only", true).await;
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(app)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let owner = f.broker_credential("owner", Some(app), true).await;
+    let secret = f
+        .wrapper_secret("owner", owner, owner, "owner.example.test")
+        .await;
+    f.grant(
+        Grantee::Principal(actor),
+        "static_secret_id",
+        secret,
+        DIRECT,
+    )
+    .await;
+    let dm = f.proxy(Some(actor), None, json!({})).await;
+    let shared = f.proxy(Some(channel), Some(actor), json!({})).await;
+    let unrelated = f.proxy(Some(channel), None, json!({})).await;
+    let legacy = f.sync(&dm).await;
+    assert!(secret_hosts(&legacy).is_empty());
+    assert!(secret_hosts(&f.sync(&shared).await).is_empty());
+
+    // Reconciliation must restore missing grants on a matching principal even
+    // when its verified Slack identity fields do not change.
+    let remove_grant = || async {
+        sqlx::query("DELETE FROM grants WHERE principal_id = $1 AND static_secret_id = $2")
+            .bind(actor)
+            .bind(secret)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    remove_grant().await;
+    let cached_before = f.sync(&dm).await;
+    let link = || async {
+        link_verified_slack_user(&f.pool, &actor_oid, &user, &team, &email, "example.com")
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        link().await,
+        SlackLinkOutcome::Reconciled { grants_added: true }
+    );
+    let current_revision = || async {
+        centaur_console_db::find_principal(&f.pool, actor)
+            .await
+            .unwrap()
+            .unwrap()
+            .labels[VERIFIED_SLACK_LINK_LABEL]
+            .clone()
+    };
+    let revision = current_revision().await;
+    assert!(revision.is_string());
+    assert_eq!(
+        link().await,
+        SlackLinkOutcome::Reconciled {
+            grants_added: false
+        }
+    );
+    assert_eq!(current_revision().await, revision);
+    remove_grant().await;
+    assert_eq!(
+        link().await,
+        SlackLinkOutcome::Reconciled { grants_added: true }
+    );
+    assert_ne!(current_revision().await, revision);
+
+    // A personal OAuth account connected after linking can carry an unrelated
+    // provider email. The OAuth-side reconciliation sees the same owner link.
+    let personal_app = f.oauth_app("personal", true).await;
+    let personal = f
+        .broker_credential("personal", Some(personal_app), true)
+        .await;
+    sqlx::query(
+        "UPDATE broker_credentials SET provider_email = 'personal@example.net' WHERE id = $1",
+    )
+    .bind(personal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.wrapper_secret("personal", personal, personal, "personal.example.test")
+        .await;
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(f.admin)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let (linked, ()) = tokio::join!(link(), async {
+        apply_for_credential(&mut tx, personal).await.unwrap();
+        assert!(connection_owner(&mut tx, actor, owner).await.unwrap());
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(
+        linked,
+        SlackLinkOutcome::Reconciled {
+            grants_added: false
+        }
+    );
+    let (status, updated) = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&dm),
+            json!({ "config_hash": cached_before["config_hash"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        secret_hosts(&updated),
+        vec!["owner.example.test", "personal.example.test"]
+    );
+    assert_eq!(secret_hosts(&f.sync(&shared).await), secret_hosts(&updated));
+    assert!(secret_hosts(&f.sync(&unrelated).await).is_empty());
+
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&team)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, revoked) = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&dm),
+            json!({ "config_hash": updated["config_hash"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!secret_hosts(&revoked).contains(&"owner.example.test".to_owned()));
+    assert!(!secret_hosts(&f.sync(&shared).await).contains(&"owner.example.test".to_owned()));
 }
 
 #[tokio::test]

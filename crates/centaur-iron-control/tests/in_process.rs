@@ -471,7 +471,7 @@ async fn unknown_console_requester_is_an_error_not_an_omitted_requester() {
 }
 
 #[tokio::test]
-async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
+async fn channel_requester_upsert_preserves_labels_and_ignores_raw_email() {
     let Some(pool) = test_pool().await else {
         return;
     };
@@ -507,7 +507,7 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
 
     assert_eq!(requester.id, existing.id);
     let (_, email, labels) = principal_row(&pool, &foreign_id).await.unwrap();
-    assert_eq!(email.as_deref(), Some("ada@example.com"));
+    assert_eq!(email, None);
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");
 }

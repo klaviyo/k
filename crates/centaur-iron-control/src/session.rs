@@ -23,7 +23,6 @@ use crate::principal::{
 struct SessionPrincipalMetadata<'a> {
     actor_user_id: Option<&'a str>,
     slack_team_id: Option<&'a str>,
-    slack_user_email: Option<&'a str>,
     conversation_name: Option<&'a str>,
 }
 
@@ -39,7 +38,6 @@ impl<'a> SessionPrincipalMetadata<'a> {
                 .or_else(|| metadata.get("user_id"))
                 .and_then(Value::as_str),
             slack_team_id: metadata.get("slack_team_id").and_then(Value::as_str),
-            slack_user_email: metadata.get("slack_user_email").and_then(Value::as_str),
             conversation_name: metadata
                 .get("slack_conversation_name")
                 .or_else(|| metadata.get("discord_conversation_name"))
@@ -98,7 +96,6 @@ impl SessionRegistrar {
             metadata.conversation_name,
         )?;
         let mut input = principal.to_principal_input();
-        apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
         let existing = self.merge_existing_labels(&mut input).await?;
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
@@ -159,10 +156,6 @@ impl SessionRegistrar {
             }
             Some(RequesterPlan::UpsertDerived(principal)) => {
                 let mut input = principal.to_principal_input();
-                set_slack_email(
-                    &mut input,
-                    metadata.get("slack_user_email").and_then(Value::as_str),
-                );
                 let existing = self.merge_existing_labels(&mut input).await?;
                 match principal_write(existing, create_if_missing) {
                     PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
@@ -171,6 +164,17 @@ impl SessionRegistrar {
                 }
             }
         }
+    }
+
+    pub async fn link_verified_slack_user(
+        &self,
+        principal: &str,
+        claim: &crate::VerifiedSlackClaim,
+        allowed_domains: &str,
+    ) -> Result<centaur_console_db::areas::principals::SlackLinkOutcome> {
+        self.client
+            .link_verified_slack_user(principal, claim, allowed_domains)
+            .await
     }
 
     pub async fn get_principal(&self, principal: &str) -> Result<Principal> {
@@ -314,34 +318,6 @@ fn slack_permission_for_thread(
     is_direct_message(Some(conversation_id)).then(|| slack_permission(conversation_id.to_owned()))
 }
 
-fn apply_slack_dm_email(
-    thread_key: &str,
-    slack_user_email: Option<&str>,
-    input: &mut PrincipalInput,
-) {
-    let Some(conversation_id) = slack_conversation_id(thread_key) else {
-        return;
-    };
-    if is_direct_message(Some(conversation_id)) {
-        set_slack_email(input, slack_user_email);
-    }
-}
-
-/// Stamp ``slack_email`` on a user principal, skipping blank emails. Shared by
-/// the DM session path and the channel requester path so a user carries the
-/// same identity either way.
-fn set_slack_email(input: &mut PrincipalInput, slack_user_email: Option<&str>) {
-    let Some(email) = slack_user_email
-        .map(str::trim)
-        .filter(|email| !email.is_empty())
-    else {
-        return;
-    };
-    if input.slack_user_id.is_some() {
-        input.slack_email = Some(email.to_owned());
-    }
-}
-
 fn slack_permission(channel_id: String) -> SlackChannelPermissionInput {
     SlackChannelPermissionInput {
         channel_id,
@@ -406,40 +382,6 @@ mod tests {
             .slack_team_id,
             Some("T123")
         );
-    }
-
-    #[test]
-    fn session_principal_metadata_carries_slack_user_email() {
-        assert_eq!(
-            SessionPrincipalMetadata::from_session_metadata(Some(&json!({
-                "slack_user_email": "ada@example.com"
-            })))
-            .slack_user_email,
-            Some("ada@example.com")
-        );
-    }
-
-    #[test]
-    fn slack_dm_email_applies_only_to_dm_user_principals() {
-        let mut dm_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
-            .expect("DM principal should be derivable")
-            .to_principal_input();
-        apply_slack_dm_email(
-            "slack:T123:D123:1773364194.179929",
-            Some(" ada@example.com "),
-            &mut dm_input,
-        );
-        assert_eq!(dm_input.slack_email.as_deref(), Some("ada@example.com"));
-
-        let mut channel_input = derive_principal("slack:T123:C123:ts", Some("U123"), None)
-            .expect("channel principal should be derivable")
-            .to_principal_input();
-        apply_slack_dm_email(
-            "slack:T123:C123:1773364194.179929",
-            Some("ada@example.com"),
-            &mut channel_input,
-        );
-        assert_eq!(channel_input.slack_email, None);
     }
 
     #[tokio::test]
@@ -624,27 +566,6 @@ mod tests {
             panic!("expected a Slack requester upsert");
         };
         assert_eq!(principal.foreign_id, "slack-user-t123-u123");
-    }
-
-    #[test]
-    fn slack_email_applies_only_to_user_principals_with_non_blank_email() {
-        let mut user_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
-            .expect("DM principal should be derivable")
-            .to_principal_input();
-        set_slack_email(&mut user_input, Some(" ada@example.com "));
-        assert_eq!(user_input.slack_email.as_deref(), Some("ada@example.com"));
-
-        let mut blank_input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
-            .expect("DM principal should be derivable")
-            .to_principal_input();
-        set_slack_email(&mut blank_input, Some("   "));
-        assert_eq!(blank_input.slack_email, None);
-
-        let mut channel_input = derive_principal("slack:T123:C123:ts", None, None)
-            .expect("channel principal should be derivable")
-            .to_principal_input();
-        set_slack_email(&mut channel_input, Some("ada@example.com"));
-        assert_eq!(channel_input.slack_email, None);
     }
 
     #[test]

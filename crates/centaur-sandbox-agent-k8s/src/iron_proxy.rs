@@ -878,6 +878,7 @@ impl AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        slack_link_revision: Option<&str>,
     ) -> SandboxResult<()> {
         if self.config.iron_proxy.is_none() {
             return Ok(());
@@ -891,12 +892,17 @@ impl AgentSandboxBackend {
                 .get(id.as_str())
                 .await
                 .map_err(|err| map_kube_error("get sandbox for proxy principal check", err))?;
-            if proxy_binding_matches(
-                sandbox.metadata.annotations.as_ref(),
-                principal_id,
-                requester_principal_id,
-                labels,
-            ) {
+            let annotations = sandbox.metadata.annotations.as_ref();
+            let same_binding =
+                proxy_binding_matches(annotations, principal_id, requester_principal_id);
+            let pending_revision = slack_link_revision.filter(|revision| {
+                !same_binding || !slack_link_sync_acknowledged(annotations, revision)
+            });
+            if same_binding && labels.is_empty() {
+                if let Some(revision) = pending_revision {
+                    self.sync_slack_link_revision(id, principal_id, revision)
+                        .await?;
+                }
                 return Ok(());
             }
 
@@ -906,10 +912,21 @@ impl AgentSandboxBackend {
                 .assign_proxy_principal(&proxy_id, principal_id, requester_principal_id, labels)
                 .await
                 .map_err(|err| SandboxError::backend_source("iron-control assign proxy", err))?;
-            self.patch_iron_control_principal_annotation(id, principal_id, requester_principal_id)
+            if !same_binding {
+                self.patch_iron_control_principal_annotation(
+                    id,
+                    principal_id,
+                    requester_principal_id,
+                )
                 .await?;
-            self.wait_for_proxy_principal_applied(id, principal_id)
-                .await;
+            }
+            if let Some(revision) = pending_revision {
+                self.sync_slack_link_revision(id, principal_id, revision)
+                    .await?;
+            } else {
+                self.wait_for_proxy_principal_applied(id, principal_id)
+                    .await;
+            }
             return Ok(());
         }
 
@@ -927,7 +944,40 @@ impl AgentSandboxBackend {
         .await?;
         self.patch_iron_control_principal_annotation(id, principal_id, requester_principal_id)
             .await?;
+        if let Some(revision) = slack_link_revision {
+            self.sync_slack_link_revision(id, principal_id, revision)
+                .await?;
+        }
         Ok(())
+    }
+
+    async fn sync_slack_link_revision(
+        &self,
+        id: &SandboxId,
+        principal_id: &str,
+        revision: &str,
+    ) -> SandboxResult<()> {
+        let ack = self
+            .proxy_principal_ack(
+                id,
+                principal_id,
+                REASSIGN_FRESH_SYNCS,
+                "Slack credential link barrier",
+            )
+            .await?;
+        if ack != ProxyAck::Applied {
+            return Err(SandboxError::backend(format!(
+                "iron-proxy did not acknowledge the Slack credential link for sandbox {}",
+                id.as_str()
+            )));
+        }
+        self.patch_sandbox_merge(
+            id,
+            json!({
+                "metadata": { "annotations": { SLACK_LINK_SYNC_ANNOTATION: revision } }
+            }),
+        )
+        .await
     }
 
     async fn recreate_iron_proxy_resources_for_principal(
@@ -1356,6 +1406,7 @@ impl AgentSandboxBackend {
                 "annotations": {
                     crate::IRON_CONTROL_PRINCIPAL_ANNOTATION: principal_id,
                     crate::IRON_CONTROL_REQUESTER_ANNOTATION: requester_principal_id,
+                    SLACK_LINK_SYNC_ANNOTATION: null,
                 },
             },
         }));
@@ -2642,16 +2693,24 @@ fn iron_proxy_labels(id: &SandboxId, observability_enabled: bool) -> BTreeMap<St
     labels
 }
 
+const SLACK_LINK_SYNC_ANNOTATION: &str = "centaur.ai/iron-proxy-slack-link-revision";
+
+fn slack_link_sync_acknowledged(
+    annotations: Option<&BTreeMap<String, String>>,
+    revision: &str,
+) -> bool {
+    annotations
+        .and_then(|annotations| annotations.get(SLACK_LINK_SYNC_ANNOTATION))
+        .is_some_and(|applied| applied == revision)
+}
+
 /// Whether a sandbox's annotations already record the requested proxy binding,
 /// so the ensure path can skip a redundant reassignment. An absent requester
-/// annotation means "no requester" and compares equal to `None`, keeping
-/// label-less (non-Slack) sessions on the skip path. Any label
-/// refresh always reassigns, mirroring the pre-requester behavior.
+/// annotation means "no requester" and compares equal to `None`.
 fn proxy_binding_matches(
     annotations: Option<&BTreeMap<String, String>>,
     principal_id: &str,
     requester_principal_id: Option<&str>,
-    labels: &BTreeMap<String, String>,
 ) -> bool {
     let assigned_principal = annotations
         .and_then(|annotations| annotations.get(crate::IRON_CONTROL_PRINCIPAL_ANNOTATION));
@@ -2659,7 +2718,6 @@ fn proxy_binding_matches(
         .and_then(|annotations| annotations.get(crate::IRON_CONTROL_REQUESTER_ANNOTATION));
     assigned_principal.map(String::as_str) == Some(principal_id)
         && assigned_requester.map(String::as_str) == requester_principal_id
-        && labels.is_empty()
 }
 
 #[cfg(test)]
@@ -2749,61 +2807,47 @@ mod tests {
     }
 
     #[test]
-    fn proxy_binding_matches_compares_principal_requester_and_labels() {
-        let no_labels = BTreeMap::new();
-        let labels = BTreeMap::from([("centaur.slack_channel_id".to_owned(), "C1".to_owned())]);
-
-        let both = binding_annotations(Some("prn_conv"), Some("prn_req"));
+    fn an_unchanged_proxy_binding_needs_sync_for_a_new_slack_link_revision() {
+        let mut annotations = binding_annotations(Some("prn_channel"), Some("prn_requester"));
         assert!(proxy_binding_matches(
-            Some(&both),
-            "prn_conv",
-            Some("prn_req"),
-            &no_labels
+            Some(&annotations),
+            "prn_channel",
+            Some("prn_requester")
         ));
+        assert!(!slack_link_sync_acknowledged(Some(&annotations), "new"));
+        annotations.insert(SLACK_LINK_SYNC_ANNOTATION.to_owned(), "old".to_owned());
+        assert!(!slack_link_sync_acknowledged(Some(&annotations), "new"));
+        annotations.insert(SLACK_LINK_SYNC_ANNOTATION.to_owned(), "new".to_owned());
+        assert!(slack_link_sync_acknowledged(Some(&annotations), "new"));
+    }
 
+    #[test]
+    fn proxy_binding_matches_compares_principal_and_requester() {
+        let both = binding_annotations(Some("prn_conv"), Some("prn_req"));
         let no_requester = binding_annotations(Some("prn_conv"), None);
         assert!(proxy_binding_matches(
-            Some(&no_requester),
+            Some(&both),
             "prn_conv",
-            None,
-            &no_labels
+            Some("prn_req")
         ));
-
-        // A requester swap, a requester-to-none clear, and a none-to-requester
-        // bind must all fall through to reassignment.
+        assert!(proxy_binding_matches(Some(&no_requester), "prn_conv", None));
         assert!(!proxy_binding_matches(
             Some(&both),
             "prn_conv",
-            Some("prn_other"),
-            &no_labels
+            Some("prn_other")
         ));
-        assert!(!proxy_binding_matches(
-            Some(&both),
-            "prn_conv",
-            None,
-            &no_labels
-        ));
+        assert!(!proxy_binding_matches(Some(&both), "prn_conv", None));
         assert!(!proxy_binding_matches(
             Some(&no_requester),
             "prn_conv",
-            Some("prn_req"),
-            &no_labels
+            Some("prn_req")
         ));
-
-        // Principal mismatch and non-empty labels always reassign.
         assert!(!proxy_binding_matches(
             Some(&both),
             "prn_else",
-            Some("prn_req"),
-            &no_labels
+            Some("prn_req")
         ));
-        assert!(!proxy_binding_matches(
-            Some(&both),
-            "prn_conv",
-            Some("prn_req"),
-            &labels
-        ));
-        assert!(!proxy_binding_matches(None, "prn_conv", None, &no_labels));
+        assert!(!proxy_binding_matches(None, "prn_conv", None));
     }
 
     fn control_target() -> ControlPlaneEgressTarget {

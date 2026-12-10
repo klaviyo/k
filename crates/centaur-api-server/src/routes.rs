@@ -624,7 +624,7 @@ async fn create_or_get_session(
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
-    Json(request): Json<CreateSessionRequest>,
+    Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let harness =
@@ -634,6 +634,7 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
+    let slack_claim = admit_slack_claim(caller.class(), caller.identity(), &mut request.metadata);
     let target = SessionTarget::from_thread_key(&thread_key);
     let mut bot_model: Option<String> = None;
     let outcome = match api_client {
@@ -768,6 +769,14 @@ async fn create_or_get_session(
             }
         },
     };
+    if let Some(claim) = slack_claim.as_ref()
+        && thread_key.is_slack_dm()
+        && let Some(principal) = outcome.session.iron_control_principal.as_deref()
+    {
+        runtime
+            .link_slack_ingress_principal(principal, claim, &slack_sso_domains())
+            .await?;
+    }
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
     Ok(Json(CreateSessionResponse {
@@ -904,16 +913,27 @@ async fn execute_session(
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    let metadata = match api_client {
+    let mut metadata = match api_client {
         Some(Extension(client)) => {
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
             Some(api_client_metadata(client.client_id(), request.metadata))
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
+    let slack_claim = admit_slack_claim(caller.class(), caller.identity(), &mut metadata);
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
+    if let Some(claim) = slack_claim.as_ref() {
+        runtime
+            .link_slack_ingress_requester(
+                &thread_key,
+                metadata.as_ref(),
+                claim,
+                &slack_sso_domains(),
+            )
+            .await?;
+    }
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -1012,7 +1032,9 @@ impl<'a> SessionTarget<'a> {
         let Self::SlackBot { .. } = *self else {
             return Ok(());
         };
-        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+        if caller.class() != CallerClass::Ingress
+            || caller.identity() != crate::auth::SLACKBOT_IDENTITY
+        {
             return Err(ApiError::Forbidden(
                 "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
             ));
@@ -1106,6 +1128,39 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|v| !v.is_empty())
+}
+
+fn slack_sso_domains() -> String {
+    crate::console::console_env("SSO_EMAIL_DOMAINS").unwrap_or_default()
+}
+
+fn admit_slack_claim(
+    class: CallerClass,
+    identity: &str,
+    metadata: &mut Option<Value>,
+) -> Option<centaur_iron_control::VerifiedSlackClaim> {
+    let fields = metadata.as_mut()?.as_object_mut()?;
+    if class != CallerClass::Ingress || identity != crate::auth::SLACKBOT_IDENTITY {
+        fields.remove("slack_user_email");
+        fields.remove("slack_home_team_id");
+        return None;
+    }
+    let field = |key| {
+        fields
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let slack_team_id = field("slack_team_id")?;
+    if field("slack_home_team_id")? != slack_team_id {
+        return None;
+    }
+    Some(centaur_iron_control::VerifiedSlackClaim {
+        slack_user_id: field("slack_user_id")?.to_owned(),
+        slack_team_id: slack_team_id.to_owned(),
+        slack_user_email: field("slack_user_email")?.to_owned(),
+    })
 }
 
 /// `requester_principal_foreign_id` is an identity assertion made by the
@@ -1343,6 +1398,45 @@ mod session_authorization_tests {
         sanitize_execute_metadata,
     };
     use serde_json::json;
+
+    #[test]
+    fn only_authenticated_slack_ingress_mints_profile_claims() {
+        let metadata = json!({
+            "slack_user_id": "U123456789",
+            "slack_team_id": "T123456789",
+            "slack_home_team_id": "T123456789",
+            "slack_user_email": "user@example.com"
+        });
+        for (class, identity) in [
+            (CallerClass::Ingress, "githubbot"),
+            (CallerClass::Admin, "slackbot"),
+            (CallerClass::Console, "console"),
+            (CallerClass::Principal, "principal"),
+            (CallerClass::ApiClient, "api-client"),
+        ] {
+            let mut supplied = Some(metadata.clone());
+            assert!(super::admit_slack_claim(class, identity, &mut supplied).is_none());
+            assert_eq!(
+                supplied,
+                Some(json!({
+                    "slack_user_id": "U123456789",
+                    "slack_team_id": "T123456789"
+                }))
+            );
+        }
+        let mut supplied = Some(metadata.clone());
+        let claim =
+            super::admit_slack_claim(CallerClass::Ingress, "slackbot", &mut supplied).unwrap();
+        assert_eq!(claim.slack_user_id, "U123456789");
+        assert_eq!(claim.slack_team_id, "T123456789");
+        assert_eq!(claim.slack_user_email, "user@example.com");
+        let mut external = metadata;
+        external["slack_team_id"] = json!("T987654321");
+        assert!(
+            super::admit_slack_claim(CallerClass::Ingress, "slackbot", &mut Some(external))
+                .is_none()
+        );
+    }
 
     #[test]
     fn declared_workflow_starters_limit_which_callers_may_start_a_run() {

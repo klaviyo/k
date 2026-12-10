@@ -11,8 +11,9 @@
 
 use centaur_console_db::{
     areas::principals::{
-        Grantee, PermissionWrite, PrincipalError, PrincipalWrite, RoleWrite, create_principal,
-        create_role, replace_slack_channel_permissions, upsert_principal, upsert_role,
+        Grantee, PermissionWrite, PrincipalError, PrincipalWrite, RoleWrite, SlackLinkOutcome,
+        VERIFIED_SLACK_LINK_LABEL, create_principal, create_role, link_verified_slack_user,
+        replace_slack_channel_permissions, upsert_principal, upsert_role,
     },
     model::{ConsoleModel, Principal as PrincipalModel, Role as RoleModel},
 };
@@ -246,24 +247,28 @@ async fn an_update_only_revalidates_the_fields_it_changes() {
 }
 
 /// Linking a console user by Slack email runs only when the upsert body carries
-/// `slack_email`: a `slack_dm` principal is linked when that explicit email
-/// matches a Console user, an explicit non-matching email clears the link, and
-/// an omitted (or blank) email leaves the stored link alone.
 #[tokio::test]
-async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+async fn slack_dm_links_require_home_workspace_and_a_unique_active_verified_sso_user() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    let admin_email = format!("validation-{}@example.com", fixture.unique);
-    let unmatched_email = format!("unmatched-{}@example.com", fixture.unique);
+    let pool = &fixture.pool;
+    let email = format!("validation-{}@example.com", fixture.unique);
+    let subject = format!("U{}", fixture.unique.to_uppercase());
+    let team = format!("T{}", fixture.unique.to_uppercase());
     let foreign_id = fixture.name("dm-link");
-
     let (view, was_new) = upsert_principal(
-        &fixture.pool,
+        pool,
         &foreign_id,
         &PrincipalWrite {
             kind: Some(Some("slack_dm".to_owned())),
-            slack_email: Some(Some(admin_email.clone())),
+            slack_user_id: Some(Some(subject.clone())),
+            slack_team_id: Some(Some(team.clone())),
+            slack_email: Some(Some("other@example.com".to_owned())),
+            labels: Some(serde_json::Map::from_iter([(
+                VERIFIED_SLACK_LINK_LABEL.to_owned(),
+                serde_json::json!("spoofed"),
+            )])),
             ..PrincipalWrite::default()
         },
         fixture.user_id,
@@ -271,54 +276,148 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .await
     .unwrap();
     assert!(was_new);
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+    assert_eq!(view.row.console_user_id, None);
+    assert!(view.row.labels.get(VERIFIED_SLACK_LINK_LABEL).is_none());
+    let oid = PrincipalModel::oid(view.row.id);
+    let link = |email: String, domains: &'static str| {
+        let (oid, subject, team) = (&oid, &subject, &team);
+        async move {
+            link_verified_slack_user(pool, oid, subject, team, &email, domains)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(link(email.clone(), "").await, SlackLinkOutcome::Unchanged);
 
-    // An omitted email never re-runs the lookup, so the link survives.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
+    let channel = fixture.name("home");
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+         (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U000000000', now(), now())",
+    )
+    .bind(&team)
+    .bind(&channel)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        link(email.clone(), "").await,
+        SlackLinkOutcome::Unchanged,
+        "password-only"
+    );
+    let unlinked = centaur_console_db::find_principal(pool, view.row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unlinked.slack_email.as_deref(), Some(email.as_str()));
+    assert_eq!(unlinked.console_user_id, None);
+    assert!(unlinked.labels.get(VERIFIED_SLACK_LINK_LABEL).is_none());
+    let add_identity = |owner, provider: &'static str, verified| {
+        let identity = fixture.name(provider);
+        let email = format!("  {}  ", email.to_ascii_uppercase());
+        async move {
+            sqlx::query(
+                "INSERT INTO user_identities \
+                 (user_id, provider, subject, email, email_verified, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, now(), now())",
+            )
+            .bind(owner)
+            .bind(provider)
+            .bind(identity)
+            .bind(email)
+            .bind(verified)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    };
+    add_identity(fixture.user_id, "okta", false).await;
+    assert_eq!(
+        link(email.clone(), "").await,
+        SlackLinkOutcome::Unchanged,
+        "unverified email"
+    );
+    sqlx::query("UPDATE user_identities SET email_verified = true WHERE user_id = $1")
+        .bind(fixture.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        link(email.clone(), "invalid.test").await,
+        SlackLinkOutcome::Unchanged
+    );
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, status, created_at, updated_at) \
+         VALUES ($1, 'active', now(), now()) RETURNING id",
+    )
+    .bind(format!("{}@example.com", fixture.name("other")))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    add_identity(other, "google", true).await;
+    assert_eq!(
+        link(email.clone(), "").await,
+        SlackLinkOutcome::Unchanged,
+        "ambiguous identity"
+    );
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        link_verified_slack_user(pool, &oid, "UOTHER0000", &team, &email, "")
+            .await
+            .unwrap(),
+        SlackLinkOutcome::Unchanged,
+    );
+    assert_eq!(
+        link(
+            format!("  {}  ", email.to_ascii_uppercase()),
+            "EXAMPLE.COM, example.test"
+        )
+        .await,
+        SlackLinkOutcome::Reconciled {
+            grants_added: false
+        },
+    );
+    let original = centaur_console_db::find_principal(pool, view.row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.console_user_id, Some(fixture.user_id));
+    let revision = original.labels.get(VERIFIED_SLACK_LINK_LABEL).unwrap();
+
+    for (id, status) in [(fixture.user_id, "disabled"), (other, "active")] {
+        sqlx::query("UPDATE users SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(link(email.clone(), "").await, SlackLinkOutcome::Conflict);
+    let (renamed, _) = upsert_principal(
+        pool,
+        &oid,
         &PrincipalWrite {
             name: Some(Some("Renamed".to_owned())),
+            labels: Some(serde_json::Map::new()),
             ..PrincipalWrite::default()
         },
         fixture.user_id,
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+    assert_eq!(renamed.row.console_user_id, Some(fixture.user_id));
+    assert_eq!(
+        renamed.row.labels.get(VERIFIED_SLACK_LINK_LABEL),
+        Some(revision)
+    );
 
-    // A supplied email with no matching Console user clears the previous link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(unmatched_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, None);
-
-    // A supplied matching email links again.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(admin_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // An explicit null (or blank) email is blank, so it keeps the link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
+    let (cleared, _) = upsert_principal(
+        pool,
+        &oid,
         &PrincipalWrite {
             slack_email: Some(None),
             ..PrincipalWrite::default()
@@ -327,52 +426,39 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // A direct console_user_id still sets and clears the link when no email is
-    // supplied; the email lookup never runs in that case.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
+    assert_eq!(cleared.row.console_user_id, None);
+    assert!(cleared.row.labels.get(VERIFIED_SLACK_LINK_LABEL).is_none());
+    let (manual, _) = upsert_principal(
+        pool,
+        &oid,
         &PrincipalWrite {
-            console_user_id: Some(None),
+            console_user_id: Some(Some(other)),
             ..PrincipalWrite::default()
         },
         fixture.user_id,
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, None);
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            console_user_id: Some(Some(fixture.user_id)),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+    assert_eq!(manual.row.console_user_id, Some(other));
+    assert!(manual.row.labels.get(VERIFIED_SLACK_LINK_LABEL).is_none());
 
-    // Only a `slack_dm` principal has the Slack email bridge.
-    let (view, was_new) = upsert_principal(
-        &fixture.pool,
-        &fixture.name("channel-link"),
-        &PrincipalWrite {
-            kind: Some(Some("slack_channel".to_owned())),
-            slack_email: Some(Some(admin_email)),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert!(was_new);
-    assert_eq!(view.row.console_user_id, None);
-
+    sqlx::query("DELETE FROM slack_bot_channels WHERE channel_id = $1")
+        .bind(channel)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM user_identities WHERE user_id IN ($1, $2)")
+        .bind(other)
+        .bind(fixture.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
     fixture.cleanup().await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

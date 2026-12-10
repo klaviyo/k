@@ -232,9 +232,16 @@ impl SandboxManager {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        slack_link_revision: Option<&str>,
     ) -> SandboxResult<()> {
         self.backend
-            .ensure_iron_control_proxy_resources(id, principal_id, requester_principal_id, labels)
+            .ensure_iron_control_proxy_resources(
+                id,
+                principal_id,
+                requester_principal_id,
+                labels,
+                slack_link_revision,
+            )
             .await
     }
 }

@@ -826,9 +826,16 @@ impl SandboxBackend for AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        slack_link_revision: Option<&str>,
     ) -> SandboxResult<()> {
-        self.ensure_proxy_resources_for_principal(id, principal_id, requester_principal_id, labels)
-            .await
+        self.ensure_proxy_resources_for_principal(
+            id,
+            principal_id,
+            requester_principal_id,
+            labels,
+            slack_link_revision,
+        )
+        .await
     }
 
     async fn enable_observability(&self, id: &SandboxId) -> SandboxResult<()> {

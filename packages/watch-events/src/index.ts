@@ -12,16 +12,37 @@ export const GITHUB_WATCH_SIGNAL_KINDS = [
   "github.pr_closed",
 ] as const;
 
+export const LINEAR_WATCH_SIGNAL_KINDS = [
+  "linear.comment",
+  "linear.status_changed",
+  "linear.assignee_changed",
+  "linear.issue_updated",
+  "linear.issue_closed",
+] as const;
+
+export const SLACK_WATCH_SIGNAL_KINDS = [
+  "slack.message",
+  "slack.reaction_added",
+] as const;
+
 export const WATCH_SYSTEM_SIGNAL_KINDS = ["watch.fallback"] as const;
 
 export const ALL_WATCH_SIGNAL_KINDS = [
   ...GITHUB_WATCH_SIGNAL_KINDS,
+  ...LINEAR_WATCH_SIGNAL_KINDS,
+  ...SLACK_WATCH_SIGNAL_KINDS,
   ...WATCH_SYSTEM_SIGNAL_KINDS,
 ] as const;
 
 export type GithubWatchSignalKind = (typeof GITHUB_WATCH_SIGNAL_KINDS)[number];
+export type LinearWatchSignalKind = (typeof LINEAR_WATCH_SIGNAL_KINDS)[number];
+export type SlackWatchSignalKind = (typeof SLACK_WATCH_SIGNAL_KINDS)[number];
 export type WatchSystemSignalKind = (typeof WATCH_SYSTEM_SIGNAL_KINDS)[number];
-export type WatchSignalKind = GithubWatchSignalKind | WatchSystemSignalKind;
+export type WatchSignalKind =
+  | GithubWatchSignalKind
+  | LinearWatchSignalKind
+  | SlackWatchSignalKind
+  | WatchSystemSignalKind;
 
 export type WatchStatus = "active" | "paused" | "released" | "expired";
 export type WatchDispatchPhase =
@@ -39,6 +60,12 @@ export type InboundWatchSignal<
   resource_key?: string;
   repo?: string;
   head_sha?: string;
+  /**
+   * Monotonic event cursor/watermark (e.g. Slack message `ts` or Linear RFC3339
+   * timestamp). Non-terminal signals with `cursor <= watch.cursor` are ignored
+   * to prevent echoes/replays, and dispatching advances the watch watermark.
+   */
+  cursor?: string;
   /** Override whether the signal wakes the session (defaults to the kind's canonical behavior). */
   wake?: boolean;
   /** Override whether the signal auto-expires the watch on dispatch. */
@@ -57,6 +84,8 @@ export interface SessionWatch {
   requester_id: string | null;
   status: WatchStatus;
   head_sha: string | null;
+  cursor: string | null;
+  pending_cursor: string | null;
   pending_kinds: WatchSignalKind[];
   expire_on_dispatch: boolean;
   not_before: string | null;

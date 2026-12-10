@@ -11,11 +11,11 @@ pub mod store;
 pub use domain::{
     AllowAllAuthorizer, ClaimWatchInput, DEFAULT_BUSY_DEFER_SECS, DEFAULT_DISPATCH_LEASE_SECS,
     DEFAULT_FALLBACK_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_ROLE, DEFAULT_TTL_SECS, DispatchPhase,
-    GithubSignalKind, InboundSignal, MAX_DEBOUNCE_SECS, MAX_TTL_SECS, MIN_TTL_SECS,
-    PatchWatchInput, ResourceAuthorizer, SessionWatch, SignalApplyResult, SignalKind,
-    WatchDispatch, WatchError, WatchStatus, WatchSystemSignalKind, format_wake_prompt,
-    format_wake_summary, normalize_head_sha, normalize_repo, normalize_resource_key,
-    normalize_role, validate_ttl_seconds,
+    GithubSignalKind, InboundSignal, LinearSignalKind, MAX_DEBOUNCE_SECS, MAX_TTL_SECS,
+    MIN_TTL_SECS, PatchWatchInput, ResourceAuthorizer, SessionWatch, SignalApplyResult, SignalKind,
+    SlackSignalKind, WatchDispatch, WatchError, WatchStatus, WatchSystemSignalKind,
+    format_wake_prompt, format_wake_summary, normalize_cursor, normalize_head_sha, normalize_repo,
+    normalize_resource_key, normalize_role, validate_ttl_seconds,
 };
 pub use migrate::run as run_migrations;
 pub use store::WatchStore;
@@ -81,6 +81,22 @@ mod tests {
             SignalKind::Github(GithubSignalKind::CiFailed)
         );
         assert_eq!(
+            SignalKind::parse("slack.message").unwrap(),
+            SignalKind::Slack(SlackSignalKind::Message)
+        );
+        assert_eq!(
+            SignalKind::parse("SLACK.REACTION_ADDED").unwrap(),
+            SignalKind::Slack(SlackSignalKind::ReactionAdded)
+        );
+        assert_eq!(
+            SignalKind::parse("linear.comment").unwrap(),
+            SignalKind::Linear(LinearSignalKind::Comment)
+        );
+        assert_eq!(
+            SignalKind::parse("linear.issue_closed").unwrap(),
+            SignalKind::Linear(LinearSignalKind::IssueClosed)
+        );
+        assert_eq!(
             SignalKind::parse("watch.fallback").unwrap(),
             SignalKind::FALLBACK
         );
@@ -91,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_github_pr_resource_keys() {
+    fn normalizes_github_slack_and_linear_resource_keys() {
         assert_eq!(
             normalize_resource_key("  GitHub:PR:Org/Repo-Name#42 ").unwrap(),
             "github:pr:org/repo-name#42"
@@ -100,13 +116,60 @@ mod tests {
             normalize_resource_key("linear:issue:ENG-123").unwrap(),
             "linear:issue:eng-123"
         );
+        assert_eq!(
+            normalize_resource_key("  Slack:Thread:c01234abc:1700000000.123456 ").unwrap(),
+            "slack:thread:C01234ABC:1700000000.123456"
+        );
+        assert_eq!(
+            normalize_resource_key("slack:thread:D999:1700000000.000001").unwrap(),
+            "slack:thread:D999:1700000000.000001"
+        );
 
         assert!(normalize_resource_key("github:pr:org/repo#0").is_err());
         assert!(normalize_resource_key("github:pr:org/repo#abc").is_err());
         assert!(normalize_resource_key("github:pr:orgonly#12").is_err());
         assert!(normalize_resource_key("github:pr:org/repo").is_err());
         assert!(normalize_resource_key("github:pr:org/repo#1\ninjected").is_err());
+        assert!(normalize_resource_key("slack:thread:C123").is_err());
+        assert!(normalize_resource_key("slack:thread:X123:1700000000.123456").is_err());
+        assert!(normalize_resource_key("slack:thread:C123:notats").is_err());
+        assert!(normalize_resource_key("slack:thread:C123:1700000000").is_err());
+        assert!(normalize_resource_key("linear:issue:ENG-0").is_err());
+        assert!(normalize_resource_key("linear:issue:ENG-abc").is_err());
+        assert!(normalize_resource_key("linear:issue:123-45").is_err());
+        assert!(
+            normalize_resource_key("linear:issue:550e8400-e29b-41d4-a716-446655440000").is_err()
+        );
         assert!(normalize_resource_key("not-a-key").is_err());
+    }
+
+    #[test]
+    fn normalizes_cursors_for_slack_ts_and_rfc3339_timestamps() {
+        assert_eq!(
+            normalize_cursor(" 1700000000.123456 ").unwrap(),
+            "1700000000.123456"
+        );
+        assert_eq!(
+            normalize_cursor("2026-12-10T22:00:00Z").unwrap(),
+            "2026-12-10T22:00:00.000000Z"
+        );
+        assert_eq!(
+            normalize_cursor("2026-12-10T22:00:00.123Z").unwrap(),
+            "2026-12-10T22:00:00.123000Z"
+        );
+        assert_eq!(
+            normalize_cursor("2026-12-10T17:00:00.123-05:00").unwrap(),
+            "2026-12-10T22:00:00.123000Z"
+        );
+        // Lexicographical ordering matches chronological ordering after normalization.
+        let earlier = normalize_cursor("2026-12-10T22:00:00Z").unwrap();
+        let later = normalize_cursor("2026-12-10T22:00:00.001Z").unwrap();
+        assert!(later > earlier);
+
+        assert!(normalize_cursor("").is_err());
+        assert!(normalize_cursor("   ").is_err());
+        assert!(normalize_cursor("bad cursor").is_err());
+        assert!(normalize_cursor("bad\ncursor").is_err());
     }
 
     #[test]
@@ -161,6 +224,29 @@ mod tests {
         let clamped: InboundSignal =
             serde_json::from_str(r#"{"kind":"github.comment","debounce_seconds":9999}"#).unwrap();
         assert_eq!(clamped.effective_debounce_secs(), MAX_DEBOUNCE_SECS);
+
+        let slack_msg: InboundSignal = serde_json::from_str(
+            r#"{"kind":"slack.message","resource_key":"slack:thread:C123:1700000000.000100","cursor":"1700000000.000200"}"#,
+        )
+        .unwrap();
+        assert!(slack_msg.effective_wake());
+        assert!(!slack_msg.effective_terminal());
+        assert_eq!(slack_msg.effective_debounce_secs(), 5);
+        assert_eq!(slack_msg.cursor.as_deref(), Some("1700000000.000200"));
+
+        let linear_closed: InboundSignal = serde_json::from_str(
+            r#"{"kind":"linear.issue_closed","resource_key":"linear:issue:ENG-123","cursor":"2026-12-10T22:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(linear_closed.effective_wake());
+        assert!(linear_closed.effective_terminal());
+        assert_eq!(linear_closed.effective_debounce_secs(), 0);
+
+        let linear_updated: InboundSignal =
+            serde_json::from_str(r#"{"kind":"linear.issue_updated"}"#).unwrap();
+        assert!(linear_updated.effective_wake());
+        assert!(!linear_updated.effective_terminal());
+        assert_eq!(linear_updated.effective_debounce_secs(), 10);
     }
 
     #[test]
@@ -174,6 +260,7 @@ mod tests {
                 SignalKind::Github(GithubSignalKind::Comment),
             ],
             false,
+            None,
         );
         let p2 = format_wake_prompt(
             "github:pr:org/repo#42",
@@ -183,6 +270,7 @@ mod tests {
                 SignalKind::Github(GithubSignalKind::Comment),
             ],
             false,
+            None,
         );
         assert_eq!(p1, p2);
         assert!(p1.contains("github:pr:org/repo#42"));
@@ -194,8 +282,35 @@ mod tests {
             "pr-shepherd",
             &[SignalKind::Github(GithubSignalKind::PrClosed)],
             true,
+            None,
         );
         assert!(closed.contains("automatically expired"));
+
+        let slack_prompt = format_wake_prompt(
+            "slack:thread:C123:1700000000.000100",
+            "default",
+            &[SignalKind::Slack(SlackSignalKind::Message)],
+            false,
+            Some("1700000000.000500"),
+        );
+        assert!(slack_prompt.contains("since cursor: 1700000000.000500"));
+        assert!(slack_prompt.contains("slack.thread_replies"));
+        assert!(slack_prompt.contains(r#"oldest: "1700000000.000500""#));
+        assert!(slack_prompt.contains("inclusive: false"));
+
+        let linear_prompt = format_wake_prompt(
+            "linear:issue:eng-123",
+            "default",
+            &[
+                SignalKind::Linear(LinearSignalKind::Comment),
+                SignalKind::Linear(LinearSignalKind::StatusChanged),
+            ],
+            false,
+            Some("2026-12-10T22:00:00.000000Z"),
+        );
+        assert!(linear_prompt.contains("since cursor: 2026-12-10T22:00:00.000000Z"));
+        assert!(linear_prompt.contains("linear.comment, linear.status_changed"));
+        assert!(linear_prompt.contains("changes after 2026-12-10T22:00:00.000000Z"));
 
         let summary = format_wake_summary(
             "github:pr:org/repo#42",

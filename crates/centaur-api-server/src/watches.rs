@@ -41,6 +41,8 @@ pub(crate) struct ClaimWatchRequest {
     #[serde(default)]
     pub(crate) head_sha: Option<String>,
     #[serde(default)]
+    pub(crate) cursor: Option<String>,
+    #[serde(default)]
     pub(crate) ttl_seconds: Option<i64>,
     #[serde(default)]
     pub(crate) fallback_seconds: Option<i64>,
@@ -50,6 +52,8 @@ pub(crate) struct ClaimWatchRequest {
 pub(crate) struct PatchWatchRequest {
     #[serde(default)]
     pub(crate) head_sha: Option<String>,
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
     #[serde(default)]
     pub(crate) ttl_seconds: Option<i64>,
     #[serde(default)]
@@ -91,6 +95,7 @@ impl FrozenWakeInput {
             &dispatch.role,
             &dispatch.kinds,
             dispatch.terminal,
+            dispatch.since_cursor.as_deref(),
         );
         let summary = format_wake_summary(&dispatch.resource_key, &dispatch.role, &dispatch.kinds);
         let input_line = json!({
@@ -157,6 +162,7 @@ pub(crate) async fn claim_session_watch(
             thread_key: thread_key.into_string(),
             requester_id,
             head_sha: request.head_sha,
+            cursor: request.cursor,
             ttl_seconds: request.ttl_seconds,
             fallback_seconds: request.fallback_seconds,
         })
@@ -196,6 +202,7 @@ pub(crate) async fn patch_session_watch(
             &watch_id,
             &PatchWatchInput {
                 head_sha: request.head_sha,
+                cursor: request.cursor,
                 ttl_seconds: request.ttl_seconds,
                 resume: request.resume,
             },
@@ -738,6 +745,7 @@ async fn submit_prepared_dispatch(
         "resource_key": dispatch.resource_key,
         "role": dispatch.role,
         "kinds": kinds,
+        "since_cursor": dispatch.since_cursor,
         "summary": frozen.summary,
     });
 
@@ -859,6 +867,7 @@ mod tests {
                 SignalKind::Github(GithubSignalKind::CiFailed),
             ],
             terminal: false,
+            since_cursor: None,
             prepared_input: None,
             execution_id: None,
             phase: DispatchPhase::Prepared,

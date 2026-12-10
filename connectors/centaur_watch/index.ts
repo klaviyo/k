@@ -17,6 +17,13 @@ export type WatchSignalKind =
   | "github.review_submitted"
   | "github.comment"
   | "github.pr_closed"
+  | "linear.comment"
+  | "linear.status_changed"
+  | "linear.assignee_changed"
+  | "linear.issue_updated"
+  | "linear.issue_closed"
+  | "slack.message"
+  | "slack.reaction_added"
   | "watch.fallback";
 
 export type WatchStatus = "active" | "paused" | "released" | "expired";
@@ -31,6 +38,8 @@ export interface SessionWatch {
   requester_id: string | null;
   status: WatchStatus;
   head_sha: string | null;
+  cursor: string | null;
+  pending_cursor: string | null;
   pending_kinds: WatchSignalKind[];
   expire_on_dispatch: boolean;
   not_before: string | null;
@@ -41,7 +50,10 @@ export interface SessionWatch {
 }
 
 export interface ClaimWatchArgs {
-  /** Canonical resource key, e.g. `github:pr:org/repo#42`. */
+  /**
+   * Canonical resource key, e.g. `github:pr:org/repo#42`,
+   * `slack:thread:C01234ABC:1700000000.123456`, or `linear:issue:ENG-123`.
+   */
   resource_key: string;
   /** Session thread key; defaults to `ctx.context.thread_key` when running inside a session sandbox. */
   thread_key?: string;
@@ -49,6 +61,11 @@ export interface ClaimWatchArgs {
   role?: string;
   /** Current commit SHA (7-64 hex chars) used to match commit-level CI status webhooks. */
   head_sha?: string;
+  /**
+   * Monotonic event cursor/watermark (e.g. last seen Slack message `ts` or Linear RFC3339
+   * timestamp) used to suppress echoes and focus wakes on newer events.
+   */
+  cursor?: string;
   /** Lifetime in seconds (60 to 604800; default 86400). */
   ttl_seconds?: number;
   /** Fallback reconciliation interval in seconds (default 900). */
@@ -62,6 +79,8 @@ export interface UpdateWatchArgs {
   thread_key?: string;
   /** Updated commit SHA after pushing a new commit. */
   head_sha?: string;
+  /** Monotonic cursor watermark (e.g. posted Slack message `ts` or latest Linear ISO timestamp). */
+  cursor?: string;
   /** New TTL in seconds from now. */
   ttl_seconds?: number;
   /** Set true to resume a paused watch. */
@@ -141,6 +160,7 @@ export async function claim(
         resource_key: args.resource_key,
         ...(args.role !== undefined ? { role: args.role } : {}),
         ...(args.head_sha !== undefined ? { head_sha: args.head_sha } : {}),
+        ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
         ...(args.ttl_seconds !== undefined ? { ttl_seconds: args.ttl_seconds } : {}),
         ...(args.fallback_seconds !== undefined ? { fallback_seconds: args.fallback_seconds } : {}),
       },
@@ -164,6 +184,7 @@ export async function update(
       method: "PATCH",
       data: {
         ...(args.head_sha !== undefined ? { head_sha: args.head_sha } : {}),
+        ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
         ...(args.ttl_seconds !== undefined ? { ttl_seconds: args.ttl_seconds } : {}),
         ...(args.resume !== undefined ? { resume: args.resume } : {}),
       },

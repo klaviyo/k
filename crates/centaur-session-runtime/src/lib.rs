@@ -208,6 +208,11 @@ pub struct SessionRuntime {
     /// MCP Code Mode configuration, endpoint cache, and single-flight table.
     /// `None` means Code Mode is disabled on this control plane.
     codemode: Option<codemode::CodemodeState>,
+    /// Threads whose next execution must force an iron-proxy sync even if
+    /// their `(principal, requester)` annotations already match (for example
+    /// when a first-time surface link created new grants during session
+    /// admission).
+    pending_proxy_sync: Arc<DashSet<ThreadKey>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -546,6 +551,11 @@ pub struct ExecuteSessionInput {
     pub input_lines: Vec<String>,
     pub idle_timeout_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
+    /// In-memory hint set only by trusted ingress admission when a newly
+    /// created surface link may have granted credentials to an already-bound
+    /// warm sandbox. Never persisted or deserialized from untrusted input.
+    #[serde(skip)]
+    pub force_proxy_sync: bool,
 }
 
 /// Whether appended user messages reached a running execution as a steer.
@@ -741,6 +751,7 @@ struct EnsureSessionSandboxRequest<'a> {
     proxy_labels: &'a BTreeMap<String, String>,
     desired_capabilities: &'a SessionSandboxCapabilities,
     execution_id: &'a str,
+    force_proxy_sync: bool,
 }
 
 struct PersonaResolution {
@@ -778,6 +789,7 @@ impl SessionRuntime {
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
             codemode: None,
+            pending_proxy_sync: Arc::new(DashSet::new()),
         }
     }
 
@@ -877,6 +889,51 @@ impl SessionRuntime {
     /// Load the durable session for API resource authorization.
     pub async fn session(&self, thread_key: &ThreadKey) -> Result<Session, SessionRuntimeError> {
         Ok(self.store.get_session(thread_key).await?)
+    }
+
+    /// Notify the runtime that a newly created surface link may have changed
+    /// grants for `session`'s principal. Records a pending forced proxy sync
+    /// for the next turn on this replica and, for an already-bound Slack DM
+    /// sandbox, immediately pokes `iron-proxy` so even cross-replica follow-up
+    /// turns observe the new credentials on Turn 1.
+    pub async fn notify_surface_link_created(&self, session: &Session) {
+        self.pending_proxy_sync.insert(session.thread_key.clone());
+        if !session.thread_key.is_slack_dm() {
+            return;
+        }
+        let (Some(sandbox_id), Some(principal_id)) = (
+            session.sandbox_id.as_deref(),
+            session.iron_control_principal.as_deref(),
+        ) else {
+            return;
+        };
+        let id = SandboxId::new(sandbox_id);
+        match self
+            .sandbox_runtime
+            .manager
+            .ensure_iron_control_proxy_resources(
+                &id,
+                principal_id,
+                None,
+                &session.proxy_labels,
+                true,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.pending_proxy_sync.remove(&session.thread_key);
+            }
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_proxy_force_sync_failed",
+                    thread_key = %session.thread_key,
+                    sandbox_id,
+                    %error,
+                    "failed to force-sync iron-proxy after surface link; will retry on next execution"
+                );
+            }
+        }
     }
 
     /// Returns the currently active execution ID for `thread_key` across both
@@ -1970,7 +2027,10 @@ impl SessionRuntime {
             input_lines,
             idle_timeout_ms,
             max_duration_ms,
+            force_proxy_sync,
         } = input;
+        let force_proxy_sync =
+            force_proxy_sync || self.pending_proxy_sync.remove(thread_key).is_some();
         let input_line_count = input_lines.len();
         let idempotency_key_present = idempotency_key.is_some();
         let span = info_span!(
@@ -2021,6 +2081,7 @@ impl SessionRuntime {
                             input_lines,
                             idle_timeout_ms,
                             max_duration_ms,
+                            force_proxy_sync,
                         },
                     )
                     .await;
@@ -2225,6 +2286,7 @@ impl SessionRuntime {
                     proxy_labels: &session.proxy_labels,
                     desired_capabilities: &desired_capabilities,
                     execution_id: &execution.execution_id,
+                    force_proxy_sync,
                 })
                 .instrument(execution_trace_span.clone())
                 .await
@@ -3417,6 +3479,7 @@ impl SessionRuntime {
             proxy_labels,
             desired_capabilities,
             execution_id,
+            force_proxy_sync,
         } = request;
         let span = info_span!(
             "centaur.api_rs.sandbox.ensure",
@@ -3489,6 +3552,7 @@ impl SessionRuntime {
                                         principal_id,
                                         requester_principal,
                                         proxy_labels,
+                                        force_proxy_sync,
                                     )
                                     .await?;
                             }
@@ -3545,6 +3609,7 @@ impl SessionRuntime {
                                                 principal_id,
                                                 requester_principal,
                                                 proxy_labels,
+                                                force_proxy_sync,
                                             )
                                             .await?;
                                     }
@@ -8418,6 +8483,7 @@ mod tests {
             ],
             idle_timeout_ms: None,
             max_duration_ms: None,
+            force_proxy_sync: false,
         }
     }
 
@@ -8814,6 +8880,7 @@ mod tests {
             ],
             idle_timeout_ms: None,
             max_duration_ms: None,
+            force_proxy_sync: false,
         };
         nanocode_test_runtime(&brain)
             .with_system_prompt_source(Some(Arc::new(BotPrompts)))
@@ -8973,6 +9040,7 @@ mod tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    force_proxy_sync: false,
                 },
             )
             .await
@@ -8998,6 +9066,7 @@ mod tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    force_proxy_sync: false,
                 },
             )
             .await
@@ -9067,6 +9136,7 @@ mod tests {
                         input_lines,
                         idle_timeout_ms: None,
                         max_duration_ms: None,
+                        force_proxy_sync: false,
                     },
                 )
                 .await
@@ -11395,7 +11465,13 @@ mod adoption_tests {
         ));
     }
 
-    type ProxyEnsure = (String, String, Option<String>, BTreeMap<String, String>);
+    type ProxyEnsure = (
+        String,
+        String,
+        Option<String>,
+        BTreeMap<String, String>,
+        bool,
+    );
 
     pub(crate) struct MockBackend {
         ios: Mutex<VecDeque<SandboxIo>>,
@@ -11614,12 +11690,14 @@ mod adoption_tests {
             principal_id: &str,
             requester_principal_id: Option<&str>,
             labels: &BTreeMap<String, String>,
+            force_sync: bool,
         ) -> SandboxResult<()> {
             self.proxy_ensures.lock().unwrap().push((
                 id.as_str().to_owned(),
                 principal_id.to_owned(),
                 requester_principal_id.map(ToOwned::to_owned),
                 labels.clone(),
+                force_sync,
             ));
             Ok(())
         }
@@ -11759,6 +11837,7 @@ mod adoption_tests {
                         ],
                         idle_timeout_ms: None,
                         max_duration_ms: None,
+                        force_proxy_sync: false,
                     })
                     .expect("serialize execution request"),
                 )
@@ -12143,6 +12222,7 @@ mod adoption_tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    force_proxy_sync: false,
                 },
             )
             .await
@@ -12322,6 +12402,7 @@ mod adoption_tests {
             ],
             idle_timeout_ms: None,
             max_duration_ms: None,
+            force_proxy_sync: false,
         };
 
         let execution = timeout(
@@ -12823,6 +12904,7 @@ mod adoption_tests {
                     proxy_labels: &BTreeMap::new(),
                     desired_capabilities: desired,
                     execution_id: &self.execution_id,
+                    force_proxy_sync: false,
                 })
                 .await
                 .expect("ensure sandbox")
@@ -13193,6 +13275,7 @@ mod adoption_tests {
                 proxy_labels: &proxy_labels,
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
+                force_proxy_sync: false,
             })
             .await
             .expect("reuse existing sandbox");
@@ -13204,10 +13287,95 @@ mod adoption_tests {
                 "sbx-existing".to_owned(),
                 "principal-existing".to_owned(),
                 None,
-                proxy_labels
+                proxy_labels,
+                false
             )]
         );
         reset_test_store(&store).await;
+    }
+
+    #[test]
+    fn persisted_execute_request_never_persists_or_restores_force_proxy_sync() {
+        let input = ExecuteSessionInput {
+            idempotency_key: Some("k1".to_owned()),
+            metadata: Some(json!({"source": "slackbotv2"})),
+            input_lines: vec!["{}".to_owned()],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+            force_proxy_sync: true,
+        };
+        let persisted = persisted_execute_request(&input).expect("serialize request");
+        assert!(
+            persisted.get("force_proxy_sync").is_none(),
+            "force_proxy_sync must never be persisted to durable execution JSON"
+        );
+        let restored = deserialize_persisted_execute_request(
+            "exec-1",
+            json!({
+                "idempotency_key": "k1",
+                "metadata": {"source": "slackbotv2"},
+                "input_lines": ["{}"],
+                "force_proxy_sync": true
+            }),
+        )
+        .expect("deserialize request");
+        assert!(
+            !restored.force_proxy_sync,
+            "replayed queued executions must never restore force_proxy_sync from raw JSON"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_surface_link_created_forces_proxy_sync_on_bound_dm_sandbox() {
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let store = PgSessionStore::new(pool);
+        let runtime = SessionRuntime::new(
+            store,
+            SandboxRuntime::backend(backend.clone(), SandboxSpec::new("mock")),
+            TestSessionPrincipalRegistrar,
+        );
+
+        let dm_thread = ThreadKey::try_from("slack:T01234567:D01234567:1700.1".to_owned()).unwrap();
+        let mut dm_session = Session {
+            thread_key: dm_thread.clone(),
+            status: centaur_session_core::SessionStatus::Active,
+            harness_type: HarnessType::Codex,
+            harness_thread_id: None,
+            persona_id: None,
+            title: None,
+            sandbox_id: Some("sbx-warm-dm".to_owned()),
+            sandbox_capabilities: None,
+            iron_control_principal: Some("prn_dm".to_owned()),
+            proxy_labels: BTreeMap::new(),
+            sandbox_last_active_at: None,
+            created_at: time::OffsetDateTime::now_utc(),
+            updated_at: time::OffsetDateTime::now_utc(),
+        };
+        runtime.notify_surface_link_created(&dm_session).await;
+        assert_eq!(
+            backend.proxy_ensures(),
+            vec![(
+                "sbx-warm-dm".to_owned(),
+                "prn_dm".to_owned(),
+                None,
+                BTreeMap::new(),
+                true
+            )]
+        );
+        assert!(
+            !runtime.pending_proxy_sync.contains(&dm_thread),
+            "immediate DM force sync clears pending flag on success"
+        );
+
+        // Channel thread queues pending_proxy_sync without clobbering requester.
+        dm_session.thread_key =
+            ThreadKey::try_from("slack:T01234567:C01234567:1700.2".to_owned()).unwrap();
+        runtime.notify_surface_link_created(&dm_session).await;
+        assert_eq!(backend.proxy_ensures().len(), 1);
+        assert!(runtime.pending_proxy_sync.contains(&dm_session.thread_key));
     }
 
     fn runtime_with_registrar(
@@ -13239,6 +13407,7 @@ mod adoption_tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    force_proxy_sync: false,
                 },
             )
             .await
@@ -13806,6 +13975,7 @@ mod adoption_tests {
                 proxy_labels: &BTreeMap::new(),
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
+                force_proxy_sync: false,
             })
             .await
             .expect("resume failure should fall through to replacement");
@@ -14954,6 +15124,7 @@ mod adoption_tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    force_proxy_sync: false,
                 },
             )
             .await

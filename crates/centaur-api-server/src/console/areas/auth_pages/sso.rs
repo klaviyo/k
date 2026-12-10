@@ -15,6 +15,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use centaur_console_db::{
     ConsoleUserStatus,
     areas::auth_pages::{SsoIdentity, link_or_provision_user},
+    areas::surface_links::{email_domain_allowed, parse_email_domains},
 };
 use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
@@ -630,18 +631,13 @@ fn decode_claims(id_token: &str) -> Result<Map<String, Value>, ()> {
         .ok_or(())
 }
 
+pub(super) fn allowed_email_domains() -> Vec<String> {
+    env_list("SSO_EMAIL_DOMAINS")
+}
+
 fn sso_email_allowed(email: Option<&str>) -> bool {
-    let domains = env_list("SSO_EMAIL_DOMAINS");
-    if domains.is_empty() {
-        return true;
-    }
-    // An address without `@` is compared verbatim and a domain list can admit
-    // it.
-    let email = email.unwrap_or_default().trim().to_ascii_lowercase();
-    let domain = email
-        .split_once('@')
-        .map_or(email.as_str(), |(_, domain)| domain);
-    domains.iter().any(|allowed| allowed == domain)
+    let domains = allowed_email_domains();
+    email_domain_allowed(email, &domains)
 }
 
 fn bootstrap_admin(email: &str) -> bool {
@@ -654,11 +650,9 @@ fn bootstrap_admin(email: &str) -> bool {
 /// A comma/whitespace-separated environment list, trimmed and lowercased.
 fn env_list(name: &str) -> Vec<String> {
     console_env(name)
+        .as_deref()
+        .map(parse_email_domains)
         .unwrap_or_default()
-        .split(|character: char| character == ',' || character.is_whitespace())
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect()
 }
 
 /// A comma-separated environment list preserving case and internal spaces

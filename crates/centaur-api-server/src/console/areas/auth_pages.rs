@@ -84,6 +84,11 @@ pub(crate) fn providers() -> Vec<&'static str> {
     sso::providers()
 }
 
+/// Configured SSO email domain allowlist (`CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`).
+pub(crate) fn sso_allowed_email_domains() -> Vec<String> {
+    sso::allowed_email_domains()
+}
+
 /// The Console session config. The Console router is mounted only when this is
 /// configured, so every route inside it can rely on the value.
 pub(crate) fn console_config(state: &AppState) -> &ConsoleSessionConfig {

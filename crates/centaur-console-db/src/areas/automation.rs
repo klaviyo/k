@@ -868,7 +868,10 @@ pub(crate) async fn slack_policy(
     let mut candidates: Vec<(String, String)> = Vec::new();
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' ORDER BY id ASC",
+         WHERE user_id = $1 AND provider = 'slack' \
+         UNION \
+         SELECT subject, team_id FROM user_surface_links \
+         WHERE user_id = $1 AND provider = 'slack'",
     )
     .bind(user_id)
     .fetch_all(&mut *connection)
@@ -3341,12 +3344,24 @@ pub async fn delete_personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<()>
 /// Grants the caller's key to every principal that verifiably is the caller.
 pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Result<usize> {
     let mut tx = begin_write(pool).await?;
+    let granted = apply_personal_ssh_key_grants_in_tx(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(granted)
+}
+
+/// Transactional variant of [`apply_personal_ssh_key_grants`] so callers that
+/// already hold a transaction (such as first-time surface linking or principal
+/// persistence) can grant personal SSH keys atomically before commit.
+pub async fn apply_personal_ssh_key_grants_in_tx(
+    conn: &mut PgConnection,
+    user_id: i64,
+) -> Result<usize> {
     let key_id: Option<i64> = sqlx::query_scalar(
         "SELECT k.id FROM ssh_key_secrets k JOIN users u ON u.id = k.owner_id \
          WHERE k.owner_id = $1 AND u.status = 'active' FOR UPDATE",
     )
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(key_id) = key_id else {
         return Ok(0);
@@ -3354,7 +3369,7 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
     // `owned_principals`: one OR relation over the caller's Console principal
     // and the Slack DM that provably is the caller.
     let principal_ids: Vec<i64> =
-        if let Some((subject, team_id)) = unambiguous_slack_identity(&mut tx, user_id).await? {
+        if let Some((subject, team_id)) = unambiguous_slack_identity(&mut *conn, user_id).await? {
             sqlx::query_scalar(
                 "SELECT id FROM principals WHERE \
                  (kind = 'console_user' AND console_user_id = $1) OR \
@@ -3363,14 +3378,14 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
             .bind(user_id)
             .bind(&subject)
             .bind(&team_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?
         } else {
             sqlx::query_scalar(
                 "SELECT id FROM principals WHERE kind = 'console_user' AND console_user_id = $1",
             )
             .bind(user_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?
         };
     let mut granted = 0;
@@ -3386,26 +3401,32 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
         .bind(key_id)
         .bind(DEFAULT_DIRECT_PRIORITY)
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() > 0 {
             granted += 1;
         }
     }
-    tx.commit().await?;
     Ok(granted)
 }
 
 /// `UserIdentity.unambiguous_slack_identity`: the user's one verified Slack
-/// identity, when it looks like a Slack user/team pair.
+/// identity (from SSO `user_identities` or non-login `user_surface_links`),
+/// when it looks like a Slack user/team pair.
 async fn unambiguous_slack_identity(
     executor: &mut PgConnection,
     user_id: i64,
 ) -> Result<Option<(String, String)>> {
     let pairs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' \
-           AND subject <> '' AND team_id IS NOT NULL AND team_id <> '' \
+        "SELECT DISTINCT subject, team_id FROM ( \
+             SELECT subject, team_id FROM user_identities \
+             WHERE user_id = $1 AND provider = 'slack' \
+               AND btrim(subject) <> '' AND team_id IS NOT NULL AND btrim(team_id) <> '' \
+             UNION \
+             SELECT subject, team_id FROM user_surface_links \
+             WHERE user_id = $1 AND provider = 'slack' \
+               AND btrim(subject) <> '' AND team_id IS NOT NULL AND btrim(team_id) <> '' \
+         ) slack_identities \
          ORDER BY subject, team_id",
     )
     .bind(user_id)

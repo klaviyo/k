@@ -2378,3 +2378,83 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
         .bind(f.admin).bind(format!("W{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
 }
+
+#[tokio::test]
+async fn owner_only_delivers_via_user_surface_links_and_enforces_cross_table_ambiguity() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let channel = f.principal("channel-surface").await;
+    let actor = f.principal("slack-surface-user").await;
+    let subject = format!("U{}", f.unique.to_uppercase());
+    sqlx::query(
+        "INSERT INTO user_surface_links \
+             (user_id, provider, subject, team_id, email, source, created_at, updated_at) \
+         VALUES ($1, 'slack', $2, 'T000000001', 'owner@example.com', 'verified_email_match', now(), now())",
+    )
+    .bind(f.admin)
+    .bind(&subject)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE principals SET slack_user_id = $1, slack_team_id = 'T000000001' WHERE id = $2",
+    )
+    .bind(&subject)
+    .bind(actor)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let app = f.oauth_app("personal-mcp-surface", true).await;
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(app)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let credential = f.broker_credential("surface-user", Some(app), true).await;
+    let secret = f
+        .wrapper_secret("surface-user", credential, credential, "surface.mcp.test")
+        .await;
+    f.grant(
+        Grantee::Principal(actor),
+        "static_secret_id",
+        secret,
+        DIRECT,
+    )
+    .await;
+    let token = f.proxy(Some(channel), Some(actor), json!({})).await;
+    assert_eq!(
+        secret_hosts(&f.sync(&token).await),
+        vec!["surface.mcp.test"]
+    );
+
+    // Wrong team fails closed.
+    sqlx::query("UPDATE principals SET slack_team_id = 'T000000002' WHERE id = $1")
+        .bind(actor)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(secret_hosts(&f.sync(&token).await).is_empty());
+    sqlx::query("UPDATE principals SET slack_team_id = 'T000000001' WHERE id = $1")
+        .bind(actor)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // Conflicting Slack identity in `user_identities` makes ownership ambiguous across both tables.
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
+         VALUES ($1, 'slack', $2, 'T000000002', now(), now())",
+    )
+    .bind(f.admin)
+    .bind(format!("W{}", f.unique.to_uppercase()))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert!(secret_hosts(&f.sync(&token).await).is_empty());
+}

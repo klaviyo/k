@@ -84,13 +84,18 @@ pub trait SandboxBackend: Send + Sync {
 
     /// Ensure a running sandbox's managed iron-proxy resources are present and
     /// usable for the supplied iron-control principal and requester without
-    /// otherwise changing the sandbox lifecycle.
+    /// otherwise changing the sandbox lifecycle. When `force_sync` is true,
+    /// trigger an immediate proxy config sync and wait for acknowledgement
+    /// even if the sandbox's recorded `(principal, requester)` binding already
+    /// matches (for example right after a newly created surface link grants a
+    /// credential).
     async fn ensure_iron_control_proxy_resources(
         &self,
         _id: &SandboxId,
         _principal_id: &str,
         _requester_principal_id: Option<&str>,
         _labels: &BTreeMap<String, String>,
+        _force_sync: bool,
     ) -> SandboxResult<()> {
         Ok(())
     }

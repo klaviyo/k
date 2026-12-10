@@ -878,6 +878,7 @@ impl AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        force_sync: bool,
     ) -> SandboxResult<()> {
         if self.config.iron_proxy.is_none() {
             return Ok(());
@@ -891,13 +892,20 @@ impl AgentSandboxBackend {
                 .get(id.as_str())
                 .await
                 .map_err(|err| map_kube_error("get sandbox for proxy principal check", err))?;
-            if proxy_binding_matches(
+            match proxy_reuse_action(
                 sandbox.metadata.annotations.as_ref(),
                 principal_id,
                 requester_principal_id,
                 labels,
+                force_sync,
             ) {
-                return Ok(());
+                ProxyReuseAction::Skip => return Ok(()),
+                ProxyReuseAction::ForceSyncOnly => {
+                    self.wait_for_proxy_principal_applied(id, principal_id)
+                        .await;
+                    return Ok(());
+                }
+                ProxyReuseAction::Reassign => {}
             }
 
             let iron_control = &self.config.iron_control;
@@ -2642,6 +2650,31 @@ fn iron_proxy_labels(id: &SandboxId, observability_enabled: bool) -> BTreeMap<St
     labels
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProxyReuseAction {
+    Skip,
+    ForceSyncOnly,
+    Reassign,
+}
+
+fn proxy_reuse_action(
+    annotations: Option<&BTreeMap<String, String>>,
+    principal_id: &str,
+    requester_principal_id: Option<&str>,
+    labels: &BTreeMap<String, String>,
+    force_sync: bool,
+) -> ProxyReuseAction {
+    if proxy_binding_matches(annotations, principal_id, requester_principal_id, labels) {
+        if force_sync {
+            ProxyReuseAction::ForceSyncOnly
+        } else {
+            ProxyReuseAction::Skip
+        }
+    } else {
+        ProxyReuseAction::Reassign
+    }
+}
+
 /// Whether a sandbox's annotations already record the requested proxy binding,
 /// so the ensure path can skip a redundant reassignment. An absent requester
 /// annotation means "no requester" and compares equal to `None`, keeping
@@ -2804,6 +2837,51 @@ mod tests {
             &labels
         ));
         assert!(!proxy_binding_matches(None, "prn_conv", None, &no_labels));
+    }
+
+    #[test]
+    fn proxy_reuse_action_forces_sync_when_requested_for_matching_binding() {
+        let annotations = BTreeMap::from([
+            (
+                crate::IRON_CONTROL_PRINCIPAL_ANNOTATION.to_owned(),
+                "prn_conv".to_owned(),
+            ),
+            (
+                crate::IRON_CONTROL_REQUESTER_ANNOTATION.to_owned(),
+                "prn_user".to_owned(),
+            ),
+        ]);
+        let no_labels = BTreeMap::new();
+        assert_eq!(
+            proxy_reuse_action(
+                Some(&annotations),
+                "prn_conv",
+                Some("prn_user"),
+                &no_labels,
+                false,
+            ),
+            ProxyReuseAction::Skip
+        );
+        assert_eq!(
+            proxy_reuse_action(
+                Some(&annotations),
+                "prn_conv",
+                Some("prn_user"),
+                &no_labels,
+                true,
+            ),
+            ProxyReuseAction::ForceSyncOnly
+        );
+        assert_eq!(
+            proxy_reuse_action(
+                Some(&annotations),
+                "prn_conv",
+                Some("prn_other"),
+                &no_labels,
+                true,
+            ),
+            ProxyReuseAction::Reassign
+        );
     }
 
     fn control_target() -> ControlPlaneEgressTarget {

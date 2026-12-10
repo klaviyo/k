@@ -634,6 +634,8 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
+    let metadata = sanitize_session_metadata(&caller, request.metadata, false);
+    let surface_claim = verified_slack_surface_claim(&caller, metadata.as_ref());
     let target = SessionTarget::from_thread_key(&thread_key);
     let mut bot_model: Option<String> = None;
     let outcome = match api_client {
@@ -656,7 +658,7 @@ async fn create_or_get_session(
                     &thread_key,
                     harness,
                     request.persona_id.as_deref(),
-                    Some(api_client_metadata(client.client_id(), request.metadata)),
+                    Some(api_client_metadata(client.client_id(), metadata)),
                     on_harness_conflict,
                     Some(&principal),
                 )
@@ -668,7 +670,7 @@ async fn create_or_get_session(
             ));
         }
         None => match target
-            .admit(&state, &caller, &thread_key, request.metadata.as_ref())
+            .admit(&state, &caller, &thread_key, metadata.as_ref())
             .await?
         {
             Some(admitted) => {
@@ -696,7 +698,7 @@ async fn create_or_get_session(
                                     centaur_session_core::HarnessType::Nanocode,
                                 ),
                                 None,
-                                request.metadata,
+                                metadata,
                                 on_harness_conflict,
                                 Some(bound),
                             )
@@ -716,7 +718,7 @@ async fn create_or_get_session(
                                     centaur_session_core::HarnessType::Nanocode,
                                 ),
                                 None,
-                                request.metadata.clone(),
+                                metadata.clone(),
                                 on_harness_conflict,
                             )
                             .await
@@ -733,7 +735,7 @@ async fn create_or_get_session(
                                             centaur_session_core::HarnessType::Nanocode,
                                         ),
                                         None,
-                                        request.metadata,
+                                        metadata,
                                         on_harness_conflict,
                                         Some(admitted.principal_foreign_id()),
                                     )
@@ -748,7 +750,7 @@ async fn create_or_get_session(
                             &thread_key,
                             HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
                             None,
-                            request.metadata,
+                            metadata,
                             on_harness_conflict,
                             Some(admitted.principal_foreign_id()),
                         )
@@ -761,13 +763,16 @@ async fn create_or_get_session(
                         &thread_key,
                         harness,
                         request.persona_id.as_deref(),
-                        request.metadata,
+                        metadata,
                         on_harness_conflict,
                     )
                     .await?
             }
         },
     };
+    if apply_verified_surface_claim(&state, surface_claim.as_ref()).await {
+        runtime.notify_surface_link_created(&outcome.session).await;
+    }
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
     Ok(Json(CreateSessionResponse {
@@ -907,13 +912,16 @@ async fn execute_session(
     let metadata = match api_client {
         Some(Extension(client)) => {
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
-            Some(api_client_metadata(client.client_id(), request.metadata))
+            let sanitized = sanitize_session_metadata(&caller, request.metadata, true);
+            Some(api_client_metadata(client.client_id(), sanitized))
         }
-        None => sanitize_execute_metadata(caller.class(), request.metadata),
+        None => sanitize_session_metadata(&caller, request.metadata, true),
     };
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
+    let surface_claim = verified_slack_surface_claim(&caller, metadata.as_ref());
+    let force_proxy_sync = apply_verified_surface_claim(&state, surface_claim.as_ref()).await;
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -923,6 +931,7 @@ async fn execute_session(
                 input_lines: request.input_lines,
                 idle_timeout_ms: request.idle_timeout_ms,
                 max_duration_ms: request.max_duration_ms,
+                force_proxy_sync,
             },
         )
         .await?;
@@ -1108,20 +1117,118 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// `requester_principal_foreign_id` is an identity assertion made by the
-/// authenticated Console service, not ordinary caller-controlled metadata.
-/// Strip it from every other caller class before the execution is persisted so
-/// the runtime can safely honor Console requesters on any thread namespace.
-fn sanitize_execute_metadata(
-    caller_class: CallerClass,
+fn is_slackbot_ingress(caller: &AuthenticatedCaller) -> bool {
+    caller.class() == CallerClass::Ingress && caller.identity() == "slackbot"
+}
+
+/// Strip privileged identity-assertion metadata keys from callers that are not
+/// authorized to assert them:
+/// - `slack_user_email` and `slack_home_team_id` are accepted only from
+///   authenticated `slackbot` ingress.
+/// - `requester_principal_foreign_id` is accepted only from the authenticated
+///   Console service on execute requests.
+fn sanitize_session_metadata(
+    caller: &AuthenticatedCaller,
     mut metadata: Option<Value>,
+    strip_console_requester: bool,
 ) -> Option<Value> {
-    if caller_class != CallerClass::Console
-        && let Some(Value::Object(fields)) = metadata.as_mut()
-    {
-        fields.remove("requester_principal_foreign_id");
+    if let Some(Value::Object(fields)) = metadata.as_mut() {
+        if !is_slackbot_ingress(caller) {
+            fields.remove("slack_user_email");
+            fields.remove("slack_home_team_id");
+        }
+        if strip_console_requester && caller.class() != CallerClass::Console {
+            fields.remove("requester_principal_foreign_id");
+        }
     }
     metadata
+}
+
+/// Mint a typed [`centaur_console_db::areas::surface_links::VerifiedSurfaceClaim`]
+/// strictly at authenticated `slackbot` ingress admission. Non-slackbot HTTP
+/// callers, in-process workflow callers, and replayed queued executions never
+/// pass through this boundary.
+fn verified_slack_surface_claim(
+    caller: &AuthenticatedCaller,
+    metadata: Option<&Value>,
+) -> Option<centaur_console_db::areas::surface_links::VerifiedSurfaceClaim> {
+    if !is_slackbot_ingress(caller) {
+        return None;
+    }
+    let subject = metadata_str(metadata, "slack_user_id")?;
+    let team_id = metadata_str(metadata, "slack_team_id")?;
+    let home_team_id = metadata_str(metadata, "slack_home_team_id")?;
+    if !team_id.eq_ignore_ascii_case(home_team_id) {
+        return None;
+    }
+    let email = metadata_str(metadata, "slack_user_email")?;
+    Some(
+        centaur_console_db::areas::surface_links::VerifiedSurfaceClaim::slack(
+            subject, team_id, email,
+        ),
+    )
+}
+
+async fn apply_verified_surface_claim(
+    state: &AppState,
+    claim: Option<&centaur_console_db::areas::surface_links::VerifiedSurfaceClaim>,
+) -> bool {
+    let Some(claim) = claim else {
+        return false;
+    };
+    let Ok(pool) = state.console_session_db() else {
+        return false;
+    };
+    let allowed_domains = crate::console::areas::auth_pages::sso_allowed_email_domains();
+    match centaur_console_db::areas::surface_links::ensure_verified_surface_link(
+        &pool,
+        claim,
+        &allowed_domains,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            match outcome {
+                centaur_console_db::areas::surface_links::SurfaceLinkOutcome::Conflict {
+                    reason,
+                } => {
+                    tracing::warn!(
+                        provider = %claim.provider,
+                        subject = %claim.subject,
+                        ?reason,
+                        "refused conflicting verified surface link"
+                    );
+                }
+                centaur_console_db::areas::surface_links::SurfaceLinkOutcome::Linked {
+                    user_id,
+                    link_id,
+                    reconciled_principals,
+                    ssh_keys_granted,
+                } => {
+                    tracing::info!(
+                        provider = %claim.provider,
+                        subject = %claim.subject,
+                        user_id,
+                        link_id,
+                        reconciled_principals,
+                        ssh_keys_granted,
+                        "created verified surface link and reconciled principals"
+                    );
+                }
+                _ => {}
+            }
+            outcome.created_new_link()
+        }
+        Err(error) => {
+            tracing::warn!(
+                provider = %claim.provider,
+                subject = %claim.subject,
+                %error,
+                "failed to ensure verified surface link; continuing turn"
+            );
+            false
+        }
+    }
 }
 
 async fn interrupt_session_execution(
@@ -1339,8 +1446,8 @@ mod session_authorization_tests {
     use std::collections::BTreeSet;
 
     use super::{
-        CallerClass, caller_may_start_workflow, principal_subject_owns_session,
-        sanitize_execute_metadata,
+        AuthenticatedCaller, CallerClass, caller_may_start_workflow,
+        principal_subject_owns_session, sanitize_session_metadata, verified_slack_surface_claim,
     };
     use serde_json::json;
 
@@ -1388,19 +1495,88 @@ mod session_authorization_tests {
             "source": "console",
             "requester_principal_foreign_id": "console-user-ada"
         });
+        let console_caller = AuthenticatedCaller::new(
+            CallerClass::Console,
+            "console",
+            std::iter::empty(),
+            None,
+            None,
+        );
 
         assert_eq!(
-            sanitize_execute_metadata(CallerClass::Console, Some(metadata.clone())),
+            sanitize_session_metadata(&console_caller, Some(metadata.clone()), true),
             Some(metadata.clone())
         );
-        for caller_class in [
-            CallerClass::Admin,
-            CallerClass::Ingress,
-            CallerClass::Principal,
+        for (caller_class, identity) in [
+            (CallerClass::Admin, "api-rs-admin"),
+            (CallerClass::Ingress, "slackbot"),
+            (CallerClass::Principal, "prn_1"),
+            (CallerClass::ApiClient, "acl_1"),
         ] {
+            let caller =
+                AuthenticatedCaller::new(caller_class, identity, std::iter::empty(), None, None);
             assert_eq!(
-                sanitize_execute_metadata(caller_class, Some(metadata.clone())),
+                sanitize_session_metadata(&caller, Some(metadata.clone()), true),
                 Some(json!({ "source": "console" }))
+            );
+        }
+    }
+
+    #[test]
+    fn only_slackbot_ingress_keeps_slack_email_and_mints_verified_surface_claim() {
+        let metadata = json!({
+            "source": "slackbotv2",
+            "slack_user_id": "U0123456789",
+            "slack_team_id": "T0123456789",
+            "slack_home_team_id": "T0123456789",
+            "slack_user_email": "ada@example.com"
+        });
+
+        let slackbot = AuthenticatedCaller::new(
+            CallerClass::Ingress,
+            "slackbot",
+            std::iter::empty(),
+            Some(&["slack:"]),
+            None,
+        );
+        assert_eq!(
+            sanitize_session_metadata(&slackbot, Some(metadata.clone()), false),
+            Some(metadata.clone())
+        );
+        let claim = verified_slack_surface_claim(&slackbot, Some(&metadata))
+            .expect("slackbot ingress mints claim");
+        assert_eq!(claim.provider, "slack");
+        assert_eq!(claim.subject, "U0123456789");
+        assert_eq!(claim.team_id.as_deref(), Some("T0123456789"));
+        assert_eq!(claim.email.as_deref(), Some("ada@example.com"));
+
+        // Mismatched team vs home_team never mints a claim even for slackbot.
+        let foreign = json!({
+            "slack_user_id": "U0123456789",
+            "slack_team_id": "T9999999999",
+            "slack_home_team_id": "T0123456789",
+            "slack_user_email": "ada@example.com"
+        });
+        assert!(verified_slack_surface_claim(&slackbot, Some(&foreign)).is_none());
+
+        // Non-slackbot callers have slack_user_email and slack_home_team_id
+        // stripped and can never mint a verified surface claim.
+        for (class, identity) in [
+            (CallerClass::Ingress, "linearbot"),
+            (CallerClass::Ingress, "githubbot"),
+            (CallerClass::Admin, "api-rs-admin"),
+            (CallerClass::Console, "console"),
+            (CallerClass::Principal, "prn_1"),
+            (CallerClass::ApiClient, "acl_1"),
+        ] {
+            let caller = AuthenticatedCaller::new(class, identity, std::iter::empty(), None, None);
+            let sanitized = sanitize_session_metadata(&caller, Some(metadata.clone()), true)
+                .expect("sanitized metadata");
+            assert!(sanitized.get("slack_user_email").is_none(), "{identity}");
+            assert!(sanitized.get("slack_home_team_id").is_none(), "{identity}");
+            assert!(
+                verified_slack_surface_claim(&caller, Some(&metadata)).is_none(),
+                "{identity} must never mint a Slack surface claim"
             );
         }
     }

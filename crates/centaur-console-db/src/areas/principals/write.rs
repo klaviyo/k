@@ -13,8 +13,13 @@ use super::{
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
     principal_defaults,
 };
+use crate::areas::automation;
 use crate::areas::reconciliation;
 use crate::areas::secrets::Grantee;
+use crate::areas::surface_links::{
+    self, UniqueUserMatch, find_active_slack_linked_user, find_unique_verified_sso_user_by_email,
+    slack_bot_home_team_in_conn,
+};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
 use crate::validation::{ValidateFields, Validation};
@@ -181,10 +186,42 @@ impl PrincipalDraft {
         Ok(())
     }
 
-    /// Links the console user by Slack email, called only when the body carried
-    /// a `slack_email` key.
-    async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
+    /// Aligns `console_user_id` on a `slack_dm` principal using the same
+    /// verified identity rules as `user_surface_links`:
+    ///
+    /// 1. Prefer an existing active `user_surface_links` / `user_identities`
+    ///    Slack binding for `(slack_user_id, slack_team_id)`.
+    /// 2. Otherwise, when `console_user_id` is unset and `write` supplied a
+    ///    non-blank `slack_email` for a home workspace, match the unique active
+    ///    Console user holding a verified SSO identity (`okta`, `google`, or
+    ///    `slack`) with that email.
+    ///
+    /// Never overwrites an explicit `console_user_id` write or clears an
+    /// existing link on email drift.
+    async fn link_console_user(
+        &mut self,
+        conn: &mut PgConnection,
+        email_provided: bool,
+    ) -> Result<()> {
         if self.kind.as_deref() != Some("slack_dm") {
+            return Ok(());
+        }
+        if let (Some(slack_user_id), Some(slack_team_id)) = (
+            self.slack_user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+            self.slack_team_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+        ) && let Some(user_id) =
+            find_active_slack_linked_user(conn, slack_user_id, slack_team_id).await?
+        {
+            self.console_user_id = Some(user_id);
+            return Ok(());
+        }
+        if self.console_user_id.is_some() || !email_provided {
             return Ok(());
         }
         let Some(email) = self
@@ -195,12 +232,22 @@ impl PrincipalDraft {
         else {
             return Ok(());
         };
-        self.console_user_id =
-            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 AND email <> $2")
-                .bind(email.to_lowercase())
-                .bind(crate::SYSTEM_USER_EMAIL)
-                .fetch_optional(conn)
-                .await?;
+        let Some(team_id) = self
+            .slack_team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|team| surface_links::valid_slack_team_id(team))
+        else {
+            return Ok(());
+        };
+        if !slack_bot_home_team_in_conn(conn, team_id).await? {
+            return Ok(());
+        }
+        if let UniqueUserMatch::Unique(user_id) =
+            find_unique_verified_sso_user_by_email(conn, email).await?
+        {
+            self.console_user_id = Some(user_id);
+        }
         Ok(())
     }
 
@@ -441,8 +488,15 @@ async fn persist_principal(
 ) -> Result<PrincipalRow> {
     draft.apply(write);
     draft.apply_defaults(conn).await?;
-    if write.slack_email.is_some() {
-        draft.link_console_user(conn).await?;
+    if write.console_user_id.is_none()
+        && (was_new
+            || write.slack_email.is_some()
+            || write.slack_user_id.is_some()
+            || write.slack_team_id.is_some())
+    {
+        draft
+            .link_console_user(conn, write.slack_email.is_some())
+            .await?;
     }
     draft.apply_sandbox_repo_cache_label();
     validate_principal(conn, &mut draft).await?;
@@ -460,6 +514,11 @@ async fn persist_principal(
         .await?;
     }
     reconciliation::apply_for_principal(conn, row.id).await?;
+    if row.kind == "slack_dm"
+        && let Some(user_id) = row.console_user_id
+    {
+        automation::apply_personal_ssh_key_grants_in_tx(conn, user_id).await?;
+    }
     Ok(row)
 }
 

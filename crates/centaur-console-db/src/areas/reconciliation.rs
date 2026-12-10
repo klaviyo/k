@@ -229,7 +229,9 @@ async fn owner_slack_identity(
     user_id: i64,
 ) -> Result<Option<(String, String)>> {
     let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT subject, team_id FROM user_identities WHERE provider = 'slack' AND user_id = $1",
+        "SELECT subject, team_id FROM user_identities WHERE provider = 'slack' AND user_id = $1 \
+         UNION \
+         SELECT subject, team_id FROM user_surface_links WHERE provider = 'slack' AND user_id = $1",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)

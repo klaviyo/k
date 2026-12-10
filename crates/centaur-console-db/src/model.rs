@@ -223,6 +223,8 @@ console_models! {
     User: "users", "usr", "User", false, None;
     /// `UserIdentity` (nested under a user)
     UserIdentity: "user_identities", "usid", "UserIdentity", false, None;
+    /// `UserSurfaceLink` (non-login external surface link nested under a user)
+    UserSurfaceLink: "user_surface_links", "usl", "UserSurfaceLink", false, None;
     /// `ApiClient`
     ApiClient: "api_clients", "acl", "ApiClient", false, None;
     /// `ApiClientPrincipal` (nested under a client)

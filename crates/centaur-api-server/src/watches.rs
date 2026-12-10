@@ -751,6 +751,7 @@ async fn submit_prepared_dispatch(
                 input_lines: vec![frozen.input_line],
                 idle_timeout_ms: None,
                 max_duration_ms: None,
+                force_proxy_sync: false,
             },
         )
         .await

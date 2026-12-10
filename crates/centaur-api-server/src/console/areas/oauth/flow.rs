@@ -567,6 +567,14 @@ async fn upsert_credential(
             return Err(UpsertFailure::AccountMismatch);
         }
     }
+    // Serialize against concurrent first-time surface-link creation for the
+    // same user so OAuth connect reconciliation and surface-link reconciliation
+    // cannot write-skew and miss granting the credential.
+    sqlx::query("SELECT id FROM public.users WHERE id = $1 FOR UPDATE")
+        .bind(user.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| UpsertFailure::Internal("lock_user", error.to_string()))?;
     let existing = credential_for_app_subject(&mut tx, app.id, &subject).await?;
     if let Some(existing) = &existing
         && app.owner_only

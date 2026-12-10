@@ -770,7 +770,10 @@ async fn unambiguous_slack_identity(
 ) -> Result<(Option<String>, Option<String>)> {
     let rows: Vec<SlackIdentityRow> = sqlx::query_as(
         "SELECT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' ORDER BY id",
+         WHERE user_id = $1 AND provider = 'slack' \
+         UNION \
+         SELECT subject, team_id FROM user_surface_links \
+         WHERE user_id = $1 AND provider = 'slack'",
     )
     .bind(user_id)
     .fetch_all(&mut *tx)

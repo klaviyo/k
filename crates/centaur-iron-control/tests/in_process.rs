@@ -511,3 +511,81 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");
 }
+
+#[tokio::test]
+async fn raw_session_and_requester_metadata_never_create_user_surface_links() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, _client, [team, user, channel]) = registrar(&pool).await;
+    let tag = unique();
+    let email = format!("inproc-{tag}@example.com");
+
+    // Seed home workspace and an active Okta SSO user with matching email.
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+             (channel_id, team_id, name, bot_user_id, active, archived, private, \
+              member_user_ids, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'UBOT00001', true, false, false, '{}', now(), now())",
+    )
+    .bind(&channel)
+    .bind(&team)
+    .bind(format!("inproc-{tag}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, status, admin, created_at, updated_at) \
+         VALUES ($1, 'active', false, now(), now()) RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities \
+             (user_id, provider, subject, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'okta', $2, $3, true, now(), now())",
+    )
+    .bind(user_id)
+    .bind(format!("okta-inproc-{tag}"))
+    .bind(&email)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Direct/in-process registrar calls (such as workflows or replays) carry raw
+    // metadata without a typed ingress claim and must NEVER create a surface link.
+    let dm_meta = json!({
+        "slack_user_id": user,
+        "slack_team_id": team,
+        "slack_home_team_id": team,
+        "slack_user_email": email,
+    });
+    registrar
+        .register_session(
+            &format!("slack:{team}:D{tag}:1773364194.179929"),
+            Some(&dm_meta),
+        )
+        .await
+        .expect("register dm session");
+    registrar
+        .register_requester(
+            &format!("slack:{team}:{channel}:1773364194.179929"),
+            Some(&dm_meta),
+        )
+        .await
+        .expect("register channel requester");
+
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM user_surface_links WHERE provider = 'slack' AND subject = $1",
+    )
+    .bind(&user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        links, 0,
+        "in-process registrar metadata must never create user_surface_links"
+    );
+}

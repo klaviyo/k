@@ -44,9 +44,19 @@ WITH candidate_grants AS (
 -- direct grant, whichever principal the turn runs as. The owner is the
 -- requester (or the principal itself when there is none): a Console-user
 -- principal of the connecting user, or a Slack principal whose user id and
--- team match the connecting user's single verified Slack identity. Keep in
+-- team match the connecting user's single verified Slack identity (from
+-- either SSO `user_identities` or non-login `user_surface_links`). Keep in
 -- step with PrincipalCredentialReconciliation#connection_owner? and
 -- UserIdentity.unambiguous_slack_identity in Console.
+owner_slack_identities AS (
+    SELECT user_id, subject, team_id
+    FROM user_identities
+    WHERE provider = 'slack'
+    UNION
+    SELECT user_id, subject, team_id
+    FROM user_surface_links
+    WHERE provider = 'slack'
+),
 effective_grants AS (
     SELECT g.* FROM candidate_grants g
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
@@ -57,8 +67,8 @@ effective_grants AS (
         NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
             (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
             (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
-                SELECT 1 FROM user_identities ui
-                WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'
+                SELECT 1 FROM owner_slack_identities ui
+                WHERE ui.user_id = bc.created_by_id
                   AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$'
                   AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
                   AND NULLIF(trim(actor.slack_user_id), '') IS NOT NULL
@@ -68,8 +78,8 @@ effective_grants AS (
                   -- Identities missing a subject or team are ignored, as in
                   -- Console; any other distinct pair makes the owner ambiguous.
                   AND NOT EXISTS (
-                      SELECT 1 FROM user_identities other
-                      WHERE other.user_id = ui.user_id AND other.provider = 'slack'
+                      SELECT 1 FROM owner_slack_identities other
+                      WHERE other.user_id = ui.user_id
                         AND other.subject !~ '^\s*$' AND other.team_id !~ '^\s*$'
                         AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id)
                   )

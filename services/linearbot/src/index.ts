@@ -100,6 +100,12 @@ import {
   stringValue,
   traceLog,
 } from "./utils";
+import {
+  createIssueIdentifierCache,
+  relayLinearWatchSignals,
+  resolveLinearIssueIdentifier,
+  WatchSignalRelayError,
+} from "./watch-signals";
 
 export type {
   Linearbot,
@@ -181,6 +187,16 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     };
     installLinearTokenRefresh(adapter.linearClient.client, tokenSource, logger);
   }
+  const adapter = linear as unknown as LinearSessionCapableAdapter;
+  const issueIdentifiers =
+    options.watchSignals === true
+      ? createIssueIdentifierCache(
+          options.watchResolveIssueIdentifier ??
+            ((issueId) =>
+              resolveLinearIssueIdentifier(adapter.linearClient, issueId)),
+          logger,
+        )
+      : undefined;
   const state = options.state ?? createDefaultState(options, logger);
   const sessionTurns = new SessionTurns(state, logger);
   const chat = new Chat<{ linear: typeof linear }, LinearbotThreadState>({
@@ -255,6 +271,11 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
   const app = new Hono();
   app.get("/health", (c) => c.json({ ok: true, service: "linearbot" }));
   const handleLinearWebhook = async (c: Context) => {
+    if (!c.req.header("linear-signature")) {
+      return new globalThis.Response("missing Linear signature", {
+        status: 401,
+      });
+    }
     const rawBody = await c.req.raw.clone().text();
     await ensureChatInitialized();
     if (tokenSource && !chatInitialized) {
@@ -287,7 +308,17 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         },
       });
     });
-    if (awaitHandoff && response.ok) {
+    if (!response.ok) return response;
+
+    let botUserId: string | undefined;
+    if (awaitHandoff || issueIdentifiers) {
+      try {
+        botUserId = adapter.botUserId;
+      } catch {
+        botUserId = undefined;
+      }
+    }
+    if (awaitHandoff) {
       if (sessionEvent) {
         // Index the session under its issue so ordinary comments on the issue
         // can find it (routeIssueCommentToSession). Only here, after
@@ -300,15 +331,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         );
       }
       // Centaur-forward model: respond to mentions (Comment webhook) and
-      // assignments (Issue webhook) — thread = sandbox. The bot's user id is
-      // read here, after chat.webhooks.linear initialized the adapter.
-      let botUserId: string | undefined;
-      try {
-        botUserId = (linear as unknown as LinearSessionCapableAdapter)
-          .botUserId;
-      } catch {
-        botUserId = undefined;
-      }
+      // assignments (Issue webhook) — thread = sandbox.
       const handlerInput: ThreadHandlerInput = {
         botDisplayName,
         botProfileHandle,
@@ -347,14 +370,38 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         if (isRetryableSessionApiError(error))
           context.retryableErrors.push(error);
       }
-      if (context.retryableErrors.length > 0) {
-        traceLog(options, "linearbot_webhook_retry_requested", undefined, {
-          error: errorMessage(context.retryableErrors[0]),
+    }
+    let watchError: WatchSignalRelayError | undefined;
+    if (issueIdentifiers) {
+      try {
+        await relayLinearWatchSignals(rawBody, {
+          apiUrl: options.apiUrl,
+          apiKey: options.apiKey,
+          botUserId,
+          issueIdentifiers,
+          fetch: options.fetch,
         });
-        return new globalThis.Response("temporary upstream unavailable", {
-          status: 503,
+      } catch (error) {
+        if (!(error instanceof WatchSignalRelayError)) throw error;
+        watchError = error;
+        logger.warn("linearbot_watch_signal_relay_failed", {
+          error: error.message,
+          status: error.status,
         });
       }
+    }
+    if (context.retryableErrors.length > 0) {
+      traceLog(options, "linearbot_webhook_retry_requested", undefined, {
+        error: errorMessage(context.retryableErrors[0]),
+      });
+      return new globalThis.Response("temporary upstream unavailable", {
+        status: 503,
+      });
+    }
+    if (watchError) {
+      return new globalThis.Response("watch signal relay failed", {
+        status: watchError.status,
+      });
     }
     return new globalThis.Response(await response.text(), {
       headers: response.headers,

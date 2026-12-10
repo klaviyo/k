@@ -111,6 +111,7 @@ import {
   slackStreamRecipientUserId
 } from './slack-events'
 import { isSlackStopCommand } from './stop-command'
+import { relaySlackWatchSignals, WatchSignalRelayError } from './watch-signals'
 import {
   createSteeringReactionController,
   type SteeringReactionAck,
@@ -711,6 +712,20 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       if (!allowed) {
         outcome = 'ignored'
         return new globalThis.Response('ok', { status: 200 })
+      }
+      if (options.watchSignals === true) {
+        try {
+          await relaySlackWatchSignals(rawBody, options)
+        } catch (error) {
+          if (!(error instanceof WatchSignalRelayError)) throw error
+          outcome = 'error'
+          logger.warn('slackbotv2_watch_signal_relay_failed', {
+            ...webhookFields,
+            status: error.status,
+            error: error.message
+          })
+          return new globalThis.Response('Watch signal could not be recorded. Please retry.', { status: error.status })
+        }
       }
       const interaction = parseSlackWebhookPayload(rawBody)
       const workflowAction = interaction?.type === 'block_actions'

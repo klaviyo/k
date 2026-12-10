@@ -380,17 +380,16 @@ export async function channel_history(
 }
 
 /**
- * A thread, oldest first, starting with the parent. From a permalink
- * `https://…/archives/C123/p1700000000123456`, channel is C123 and ts 1700000000.123456.
+ * A thread, oldest first, starting with the parent by default. Pass `oldest`
+ * with `inclusive: false` to read only replies newer than a watch cursor.
+ * From `https://…/archives/C123/p1700000000123456`, channel is C123 and ts 1700000000.123456.
  */
 export async function thread_replies(
-  args: { channel: string; ts: string; limit?: number; cursor?: string; oldest?: string; inclusive?: boolean },
+  args: { channel: string; ts: string; oldest?: string; latest?: string; inclusive?: boolean; limit?: number; cursor?: string },
   ctx: Ctx,
 ): Promise<{ messages: Message[]; has_more: boolean; next_cursor: string | null }> {
   const params: Params = {
-    limit: args.limit,
-    cursor: args.cursor,
-    oldest: args.oldest,
+    limit: args.limit, cursor: args.cursor, oldest: slackTs(args.oldest), latest: slackTs(args.latest),
     inclusive: args.inclusive,
   };
   const body = access(ctx) === "centaur"

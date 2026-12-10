@@ -22,7 +22,7 @@ Implement the change:
 
 Open a pull request:
 - Push your branch and open a PR that closes the issue (e.g. "Closes #<number>" in the body). Keep the description brief and in plain prose — what changed and how to verify, not a code walkthrough.
-- Assign the PR to yourself, so you keep managing it through review and CI to merge.
+- Hand the PR to yourself as the message assigning you this issue says, so you keep managing it through review and CI to merge.
 - Comment on the issue linking the PR.
 
 Do not merge the PR here — opening it hands off to your PR-management flow. If at any point you can't make confident progress, stop and ask on the issue rather than pushing a guess.`;

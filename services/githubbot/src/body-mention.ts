@@ -1,6 +1,7 @@
 import { resolveAllowedAuthorAssociations } from "./authorization";
 import { backgroundWaitUntil } from "./context";
 import { buildCommentReplyBody } from "./comment-bot";
+import { mentionsHandle, sameLogin } from "./identity";
 import type { PrManagerContext } from "./pr-manager";
 import { reactWorkingOnSubject, settleSubjectReaction } from "./reactions";
 import { githubContextPreamble, runTurnStream } from "./turn";
@@ -45,11 +46,11 @@ export function handleBodyMention(
   if (number === undefined) return null;
 
   const body = stringValue(node.body);
-  if (!body || !mentionsBot(body, ctx.userName)) return null;
+  if (!body || !mentionsBot(body, ctx.mentionHandle)) return null;
 
   // Never act on the bot's own issue/PR (it opens PRs during issue work).
   const author = stringValue(isRecord(node.user) ? node.user.login : undefined);
-  if (author && author.toLowerCase() === ctx.userName.toLowerCase()) return null;
+  if (sameLogin(author, ctx.userName)) return null;
 
   // Same trust gate as the comment path, read from the issue/PR author.
   const allowed = resolveAllowedAuthorAssociations(
@@ -148,12 +149,9 @@ export function handleBodyMention(
 
 const BODY_MENTION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** Whether `body` contains a standalone @-mention of `userName` (case-insensitive). */
-export function mentionsBot(body: string, userName: string): boolean {
-  const escaped = userName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^a-zA-Z0-9_/-])@${escaped}(?![a-zA-Z0-9_-])`, "i").test(
-    body,
-  );
+/** Whether `body` contains a standalone @-mention of `handle` (see mentionsHandle). */
+export function mentionsBot(body: string, handle: string): boolean {
+  return mentionsHandle(body, handle);
 }
 
 function bodyMentionMessage(

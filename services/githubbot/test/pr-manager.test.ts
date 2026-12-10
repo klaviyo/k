@@ -610,6 +610,7 @@ describe("PR management webhooks", () => {
         logger: { debug() {}, warn() {}, error() {}, info() {} },
       },
       state,
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
 
@@ -668,6 +669,7 @@ describe("PR management webhooks", () => {
         logger: { debug() {}, warn() {}, error() {}, info() {} },
       },
       state: makeState(),
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
 
@@ -734,6 +736,7 @@ describe("PR management webhooks", () => {
         logger: { debug() {}, warn() {}, error() {}, info() {} },
       },
       state: makeState(),
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
 
@@ -787,6 +790,7 @@ describe("merge claim lifecycle", () => {
         logger: quietLogger,
       },
       state: makeState(),
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
   }
@@ -874,6 +878,7 @@ describe("CI fix counter and escalation", () => {
         fetch: () => Promise.resolve(new Response("no", { status: 400 })),
       },
       state,
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
   }
@@ -979,6 +984,7 @@ describe("workflow event emission", () => {
         },
       },
       state: makeState(),
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
   }
@@ -1396,6 +1402,7 @@ describe("management turn reaction ack", () => {
         fetch: () => Promise.resolve(new Response("no", { status: 400 })),
       },
       state: makeState(),
+      mentionHandle: "centaur-bot",
       userName: "centaur-bot",
     } as unknown as PrManagerContext;
   }

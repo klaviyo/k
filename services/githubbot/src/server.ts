@@ -1,13 +1,27 @@
 import { readFileSync } from "node:fs";
 import { drainBackgroundWork } from "./context";
 import { createGithubbot, type GithubbotOptions } from "./index";
+import type { GithubbotAppAuth } from "./types";
 
 const port = numberEnv("PORT", 3001);
 const apiUrl = stringEnv("CENTAUR_API_URL", "http://127.0.0.1:8080");
 
-// Personal access token for the bot's GitHub teammate account (the bot acts as a
-// real GitHub user — it can be requested as a reviewer, @-mentioned, assigned).
-const token = requiredEnv("GITHUB_TOKEN");
+// How the bot authenticates to GitHub, one of:
+// - a GitHub App (GITHUB_APP_ID + GITHUB_PRIVATE_KEY + GITHUB_INSTALLATION_ID):
+//   the bot acts as <slug>[bot] with short-lived installation tokens, on the
+//   App's own rate limit. An App can't be assigned or requested as a reviewer,
+//   so pair it with GITHUBBOT_WORK_LABEL and GITHUBBOT_REVIEW_LABEL.
+// - a personal access token (GITHUB_TOKEN) for a teammate account: a real
+//   GitHub user, which can be assigned, requested as a reviewer and @-mentioned.
+const appId = optionalEnv("GITHUB_APP_ID");
+const githubApp: GithubbotAppAuth | undefined = appId
+  ? {
+      appId,
+      installationId: requiredPositiveIntEnv("GITHUB_INSTALLATION_ID"),
+      privateKey: requiredEnv("GITHUB_PRIVATE_KEY").replace(/\\n/g, "\n"),
+    }
+  : undefined;
+const token = githubApp ? undefined : requiredEnv("GITHUB_TOKEN");
 
 // Signing secret configured on the GitHub repo/org webhook. The adapter verifies
 // comment webhooks; githubbot verifies the pull_request (review-request) webhook.
@@ -17,13 +31,18 @@ if (!webhookSecret) {
   throw new Error("GITHUB_WEBHOOK_SECRET (or GITHUBBOT_WEBHOOK_SECRET) is required");
 }
 
-// The bot account's GitHub login. Drives @-mention detection and matching the
-// requested reviewer on review-request webhooks, so it must be the real login.
+// The bot account's GitHub login (<slug>[bot] for an App). Matched against
+// assignees, requested reviewers and comment/commit authors, so it must be the
+// real login.
 const userName =
   optionalEnv("GITHUB_BOT_USERNAME") ?? optionalEnv("GITHUBBOT_USER_NAME");
 if (!userName) {
   throw new Error("GITHUB_BOT_USERNAME is required (the bot account's GitHub login)");
 }
+
+// What people write after @ to address the bot. Defaults to the login; an App
+// needs one, since GitHub can't @-mention it (any handle no real account uses).
+const mentionHandle = optionalEnv("GITHUBBOT_MENTION_HANDLE")?.replace(/^@/, "");
 
 // Full review methodology override. Inline wins; otherwise a mounted file (the
 // overlay's path). Unset -> the bundled DEFAULT_REVIEW_PROMPT is used.
@@ -123,6 +142,8 @@ const options: GithubbotOptions = {
   deleteBranchOnMerge: boolEnv("GITHUBBOT_DELETE_BRANCH_ON_MERGE", true),
   escalationHandle: optionalEnv("GITHUBBOT_ESCALATION_HANDLE"),
   holdLabel: optionalEnv("GITHUBBOT_HOLD_LABEL"),
+  workLabel: optionalEnv("GITHUBBOT_WORK_LABEL"),
+  reviewLabel: optionalEnv("GITHUBBOT_REVIEW_LABEL"),
   mergeMethod: mergeMethodEnv(),
   defaultHarnessType: optionalEnv("GITHUBBOT_DEFAULT_HARNESS"),
   githubApiUrl: optionalEnv("GITHUB_API_URL"),
@@ -133,8 +154,10 @@ const options: GithubbotOptions = {
   issuePrompt,
   managementPrompt,
   stateKeyPrefix: optionalEnv("GITHUBBOT_STATE_KEY_PREFIX"),
+  app: githubApp,
   token,
   userName,
+  mentionHandle,
   webhookSecret,
   logger: consoleLogger,
 };
@@ -180,6 +203,12 @@ function requiredEnv(name: string): string {
   if (!value) {
     throw new Error(`${name} is required`);
   }
+  return value;
+}
+
+function requiredPositiveIntEnv(name: string): number {
+  const value = optionalNumberEnv(name);
+  if (value === undefined) throw new Error(`${name} is required`);
   return value;
 }
 

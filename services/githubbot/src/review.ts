@@ -1,6 +1,7 @@
 import type { GitHubAdapter } from "@chat-adapter/github";
 import type { StateAdapter } from "chat";
 import { backgroundWaitUntil } from "./context";
+import { hasLabel, sameLogin } from "./identity";
 import { reactWorkingOnSubject, settleSubjectReaction } from "./reactions";
 import { DEFAULT_REVIEW_PROMPT } from "./review-prompt";
 import { runTurnStream, turnOutputChars } from "./turn";
@@ -29,6 +30,7 @@ type PullRequestWebhookPayload = {
     state?: unknown;
     title?: unknown;
   };
+  label?: { name?: unknown };
   repository?: { full_name?: unknown };
   requested_reviewer?: { login?: unknown; type?: unknown };
   requested_team?: { slug?: unknown; name?: unknown };
@@ -55,10 +57,36 @@ export function reviewThreadKey(
 }
 
 /**
+ * Whether a `pull_request` webhook asks the bot for a review: a review request,
+ * or a `labeled` event adding the deployment's review label. Cheap (no API
+ * call), so the router can tell review events from PR-management ones.
+ */
+export function isReviewTrigger(rawBody: string, options: GithubbotOptions): boolean {
+  let payload: PullRequestWebhookPayload;
+  try {
+    payload = JSON.parse(rawBody) as PullRequestWebhookPayload;
+  } catch {
+    return false;
+  }
+  if (payload.action === "review_requested") return true;
+  return isReviewLabelEvent(payload, options);
+}
+
+function isReviewLabelEvent(
+  payload: PullRequestWebhookPayload,
+  options: GithubbotOptions,
+): boolean {
+  if (payload.action !== "labeled") return false;
+  const label = stringValue(payload.label?.name);
+  return hasLabel(label ? [label] : [], options.reviewLabel);
+}
+
+/**
  * Review-on-request trigger. The GitHub chat adapter only surfaces comment
- * threads, so the `pull_request` lifecycle event (action `review_requested`)
- * arrives as a raw webhook we handle here: when the bot's teammate account is
- * the requested reviewer, run a review turn.
+ * threads, so the `pull_request` lifecycle event (action `review_requested`, or
+ * `labeled` with the review label) arrives as a raw webhook we handle here: when
+ * the bot's account is the requested reviewer, or the label was added, run a
+ * review turn.
  *
  * The review runs on its own isolated session thread (`github-review:{owner}/
  * {repo}:{number}`), kept separate from the PR's conversation thread so a review
@@ -79,7 +107,8 @@ export function handleReviewRequest(
   } catch {
     return null;
   }
-  if (payload.action !== "review_requested") return null;
+  const labelTrigger = isReviewLabelEvent(payload, input.options);
+  if (payload.action !== "review_requested" && !labelTrigger) return null;
   const repoFullName = stringValue(payload.repository?.full_name);
   const number = numberValue(payload.pull_request?.number);
   if (!repoFullName || number === undefined) return null;
@@ -89,10 +118,15 @@ export function handleReviewRequest(
   // The request is ours when the bot is the requested reviewer, or when the bot
   // belongs to a requested team (resolved asynchronously below). A request that
   // names a different individual reviewer and no team is not ours.
+  // A labeled event is ours outright: only a repo collaborator with triage
+  // rights can add a label.
   const reviewer = stringValue(payload.requested_reviewer?.login);
-  const directMatch =
-    !!reviewer && reviewer.toLowerCase() === input.botUserName.toLowerCase();
-  const teamSlug = stringValue(payload.requested_team?.slug);
+  const directMatch = labelTrigger || sameLogin(reviewer, input.botUserName);
+  // A GitHub App can't belong to a team, so a team request is never an App's,
+  // and checking costs an API call per request.
+  const teamSlug = isAppLogin(input.botUserName)
+    ? undefined
+    : stringValue(payload.requested_team?.slug);
   if (!directMatch && !teamSlug) return null;
 
   const threadKey = reviewThreadKey(owner, repo, number);
@@ -293,6 +327,11 @@ function reviewTriggerMessage(input: {
     threadId: input.threadKey,
     timestamp: new Date().toISOString(),
   };
+}
+
+/** GitHub App bot accounts are `<slug>[bot]`. */
+function isAppLogin(login: string): boolean {
+  return login.toLowerCase().endsWith("[bot]");
 }
 
 function numberValue(value: unknown): number | undefined {

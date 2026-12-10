@@ -1082,13 +1082,17 @@ linearbot:
   extraEnv: {}
   resources: {}
 
-# Chat SDK GitHub bot — GitHub teammate (PAT) ingress. Receives issue/PR comment
-# webhooks on /api/webhooks/github (the @chat-adapter/github adapter), answers in
-# the comment thread, and runs a review when the bot account is requested as a
-# reviewer. Forwards sessions to the api-rs control plane (:8080). Disabled by
-# default: requires the GITHUBBOT_TOKEN (PAT) and GITHUBBOT_WEBHOOK_SECRET secrets
-# (see contrib/scripts/bootstrap-k8s-secrets.sh). userName must be the bot
-# account's GitHub login so @-mention and review-request matching work.
+# Chat SDK GitHub bot. Receives issue/PR comment webhooks on /api/webhooks/github
+# (the @chat-adapter/github adapter), answers in the comment thread, and runs a
+# review when asked. Forwards sessions to the api-rs control plane (:8080).
+# Disabled by default. It acts as one of:
+# - a GitHub teammate account: needs the GITHUBBOT_TOKEN (PAT) and
+#   GITHUBBOT_WEBHOOK_SECRET secrets (see contrib/scripts/bootstrap-k8s-secrets.sh);
+# - a GitHub App (app.id set): needs the GITHUBBOT_APP_PRIVATE_KEY and
+#   GITHUBBOT_WEBHOOK_SECRET secrets. The App's own rate limit and short-lived
+#   tokens replace the PAT.
+# userName must be the account's GitHub login (<slug>[bot] for an App) so
+# assignee, reviewer and author matching work.
 githubbot:
   # Optional public PEM CA bundle trusted in addition to the runtime's default
   # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
@@ -1101,7 +1105,23 @@ githubbot:
     tag: latest
     pullPolicy: Always
   userName: ""
-  # v2 PR self-management (only acts on PRs assigned to the bot account).
+  # Authenticate as a GitHub App instead of with GITHUBBOT_TOKEN: the App's ID and
+  # the installation ID of the org or repo it's installed on (both non-secret).
+  # The PEM private key comes from the GITHUBBOT_APP_PRIVATE_KEY secret.
+  app:
+    id: ""
+    installationId: ""
+  # What people write after @ to address the bot. Empty = userName. An App can't
+  # be @-mentioned on GitHub, so give it a handle no real account uses.
+  mentionHandle: ""
+  # Labels that hand work to the bot, standing in for assignment and review
+  # requests (which an App can't receive). workLabel on an issue starts issue
+  # work, and on a PR has the bot manage it toward merge. reviewLabel on a PR
+  # asks for a review. Empty = assignment / review requests only.
+  workLabel: ""
+  reviewLabel: ""
+  # v2 PR self-management (only acts on PRs assigned to the bot account, or
+  # carrying workLabel).
   # Auto-merge respects branch protection and is paused per-PR by the hold label
   # / draft status.
   autoMerge: true

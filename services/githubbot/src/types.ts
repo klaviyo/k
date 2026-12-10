@@ -88,6 +88,13 @@ export type GithubbotFetch = (
   init?: RequestInit,
 ) => Promise<Response>;
 
+export type GithubbotAppAuth = {
+  appId: string;
+  installationId: number;
+  /** PEM private key. */
+  privateKey: string;
+};
+
 export type GithubbotOptions = {
   apiKey?: string;
   apiUrl: string;
@@ -163,9 +170,42 @@ export type GithubbotOptions = {
   holdLabel?: string;
   /** Merge method for auto-merge: "merge" | "squash" | "rebase". Default "squash". */
   mergeMethod?: "merge" | "squash" | "rebase";
-  /** Personal access token for the bot's GitHub teammate account. */
-  token: string;
+  /**
+   * Personal access token for the bot's GitHub teammate account. Exactly one of
+   * `token` and `app` is set.
+   */
+  token?: string;
+  /**
+   * GitHub App credentials. The bot acts as the App's `<slug>[bot]` account
+   * through installation tokens, which have their own rate limit and need no
+   * rotation. One fixed installation: every Octokit call shares one client.
+   */
+  app?: GithubbotAppAuth;
+  /**
+   * The bot's GitHub login: `<user>` for a PAT, `<slug>[bot]` for an App. Used
+   * wherever an event names a GitHub account (assignees, requested reviewers,
+   * comment, review and commit authors, the watch-signal sender filter).
+   */
   userName?: string;
+  /**
+   * The handle people write after `@` to address the bot. Defaults to
+   * `userName`. Set it when the bot is an App (which GitHub can't @-mention, so
+   * any unused handle works, e.g. `k`) or should answer to a shorter name.
+   */
+  mentionHandle?: string;
+  /**
+   * Label that hands an issue or PR to the bot, the way assigning it to the
+   * bot's account does: labeling an issue starts issue work, and a PR with the
+   * label is managed toward merge. Needed when the bot is an App, which GitHub
+   * won't let anyone assign. Unset: assignment only.
+   */
+  workLabel?: string;
+  /**
+   * Label that asks the bot to review a PR, the way requesting its account as a
+   * reviewer does. Needed when the bot is an App, which can't be requested as a
+   * reviewer. Unset: review requests only.
+   */
+  reviewLabel?: string;
   /**
    * GitHub `author_association` values allowed to drive the conversational
    * (comment-mention) path. Defaults to OWNER/MEMBER/COLLABORATOR; the sentinel

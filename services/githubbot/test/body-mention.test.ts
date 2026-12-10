@@ -64,6 +64,7 @@ function makeCtx(spies: Spies): PrManagerContext {
       fetch: () => Promise.resolve(new Response("no", { status: 400 })),
     },
     state,
+    mentionHandle: "centaur-bot",
     userName: "centaur-bot",
   } as unknown as PrManagerContext;
 }

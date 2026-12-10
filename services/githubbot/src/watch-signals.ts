@@ -20,12 +20,23 @@ export type WatchRelayConfig = {
 
 export class WatchSignalRelayError extends Error {
   readonly status: number;
+  /**
+   * api-rs refused the signal (a 4xx other than 408/429), so a redelivery would
+   * be refused too. Network errors, timeouts, throttling and 5xx are worth
+   * GitHub's retry.
+   */
+  readonly permanent: boolean;
 
-  constructor(message: string, status = 502) {
+  constructor(message: string, status = 502, permanent = false) {
     super(message);
     this.name = "WatchSignalRelayError";
     this.status = status;
+    this.permanent = permanent;
   }
+}
+
+function isPermanentRelayStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 export const WATCH_SIGNAL_EVENTS = new Set([
@@ -370,6 +381,7 @@ export async function relayWatchSignals(
       throw new WatchSignalRelayError(
         `watch signal relay returned HTTP ${response.status}`,
         response.status === 503 ? 503 : 502,
+        isPermanentRelayStatus(response.status),
       );
     }
   }

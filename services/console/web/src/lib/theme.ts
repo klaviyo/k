@@ -32,7 +32,7 @@ export function applyTheme(preference = getPreference()) {
   document.documentElement.dataset.consoleTheme = theme;
   document.documentElement.classList.toggle("dark", theme === "dark");
   const favicon = document.querySelector<HTMLLinkElement>("link[data-console-favicon]");
-  favicon?.setAttribute("href", theme === "light" ? "/icon-light.svg" : "/icon-dark.svg");
+  favicon?.setAttribute("href", theme === "light" ? "/icon-light.svg?v=agent-k" : "/icon-dark.svg?v=agent-k");
   listeners.forEach((listener) => listener());
 }
 

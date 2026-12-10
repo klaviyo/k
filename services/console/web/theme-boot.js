@@ -10,5 +10,5 @@
   document.documentElement.dataset.consoleTheme = theme;
   document.documentElement.classList.toggle("dark", theme === "dark");
   const favicon = document.querySelector("[data-console-favicon]");
-  if (favicon) favicon.setAttribute("href", theme === "light" ? "/icon-light.svg" : "/icon-dark.svg");
+  if (favicon) favicon.setAttribute("href", theme === "light" ? "/icon-light.svg?v=agent-k" : "/icon-dark.svg?v=agent-k");
 })();

@@ -1071,7 +1071,7 @@ fn consent_html(
     <meta name=\"color-scheme\" content=\"dark light\">\n\
     <meta name=\"theme-color\" content=\"#0a0a0c\" media=\"(prefers-color-scheme: dark)\">\n\
     <meta name=\"theme-color\" content=\"#ffffff\" media=\"(prefers-color-scheme: light)\">\n\
-    <link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\n\
+    <link rel=\"icon\" href=\"/icon.svg?v=agent-k\" type=\"image/svg+xml\">\n\
     <link rel=\"stylesheet\" href=\"{css}\">\n  </head>\n\n  <body>\n\
     <main class=\"oauth-main\">\n      <div class=\"oauth-column\">\n\
 <div class=\"oauth-header\">\n  <img src=\"{logo}\" alt=\"\" class=\"oauth-mark\" width=\"256\" height=\"256\">\n\

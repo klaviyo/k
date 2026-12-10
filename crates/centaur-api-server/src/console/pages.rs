@@ -353,7 +353,7 @@ pub(crate) fn server_error_page(
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>{heading} · Agent K Console</title>
     <meta name="color-scheme" content="dark light">
-    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="icon" href="/icon.svg?v=agent-k" type="image/svg+xml">
     <link rel="stylesheet" href="{stylesheet}">
   </head>
 
@@ -520,7 +520,7 @@ fn login_html(alert: Option<&str>) -> String {
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Sign In · Agent K Console</title>
     <meta name="color-scheme" content="dark light">
-    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="icon" href="/icon.svg?v=agent-k" type="image/svg+xml">
     <link rel="stylesheet" href="{stylesheet}">
   </head>
 
@@ -556,7 +556,7 @@ fn pending_html(email: &str) -> String {
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Awaiting Approval · Agent K Console</title>
     <meta name="color-scheme" content="dark light">
-    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="icon" href="/icon.svg?v=agent-k" type="image/svg+xml">
     <link rel="stylesheet" href="{stylesheet}">
   </head>
 

@@ -1,0 +1,21 @@
+services/githubbot/src/identity.ts
+  s_0f71f3687228f6::t_cb9317612a4bd9 1-28,31-34,36-44
+services/githubbot/test/app-identity.test.ts
+  s_0f71f3687228f6::t_b1d3e7d653e3e0 1-351
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.7",
+  "base_commit_sha": "84704f9bebe195387325955a6fc5bd015eb172ff",
+  "prompts": {},
+  "sessions": {
+    "s_0f71f3687228f6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8272dfca-3b01-42a6-9a79-e25441d8ca74",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Cody Patnaude <cody.patnaude@klaviyo.com>"
+    }
+  }
+}

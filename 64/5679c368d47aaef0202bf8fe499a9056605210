@@ -1,0 +1,22 @@
+services/linearbot/src/linear-auth.ts
+  s_aa3061b37f328b::t_8e1fc0c9e3f55c 1-19,23-280
+  s_aa3061b37f328b::t_b48b41b13d727a 20-22
+services/linearbot/test/linear-auth.test.ts
+  s_aa3061b37f328b::t_53390daded1ac1 1-89,91-117,119-214,216-218,221-224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.7",
+  "base_commit_sha": "645679c368d47aaef0202bf8fe499a9056605210",
+  "prompts": {},
+  "sessions": {
+    "s_aa3061b37f328b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "613013e3-5241-4328-b666-dd4d8698ed3f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Cody Patnaude <cody.patnaude@klaviyo.com>"
+    }
+  }
+}

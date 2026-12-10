@@ -1,6 +1,7 @@
 import { backgroundWaitUntil } from "./context";
 import { DEFAULT_ISSUE_PROMPT } from "./issue-prompt";
 import type { PrManagerContext } from "./pr-manager";
+import { hasLabel, sameLogin } from "./identity";
 import { reactWorkingOnSubject, settleSubjectReaction } from "./reactions";
 import { runTurnStream, turnOutputChars } from "./turn";
 import type {
@@ -26,7 +27,7 @@ import { errorMessage, noopLogger, nowMs, stringValue, traceLog } from "./utils"
  * does not post through the adapter.
  */
 
-// Reuse the PR manager's context shape (octokit + options + state + userName);
+// Reuse the PR manager's context shape (octokit, options, state, login, handle);
 // the two managers share the same GitHub credentials and KV store.
 type IssueManagerContext = PrManagerContext;
 
@@ -43,7 +44,10 @@ export function issueWorkThreadKey(
   return `github-issue:${owner}/${repo}:${n}`;
 }
 
-/** `issues` lifecycle: on `assigned` to the bot, run an autonomous work turn. */
+/**
+ * `issues` lifecycle: on `assigned` to the bot, or on `labeled` with the
+ * deployment's work label, run an autonomous work turn.
+ */
 export function handleIssueEvent(
   ctx: IssueManagerContext,
   rawBody: string,
@@ -51,15 +55,20 @@ export function handleIssueEvent(
 ): Promise<void> | null {
   const payload = parseJson(rawBody);
   if (!payload) return null;
-  if (stringValue(payload.action) !== "assigned") return null;
+  const action = stringValue(payload.action);
   const issue = isRecord(payload.issue) ? payload.issue : null;
   const repo = repoFromPayload(payload);
   if (!issue || !repo) return null;
   const number = numberValue(issue.number);
   if (number === undefined) return null;
   if (stringValue(issue.state) !== "open") return null;
-  if (!isAssignedToBot(assigneeLogins(issue.assignees), ctx.userName)) {
+  if (action === "assigned") {
     // A different assignee — not ours to act on.
+    if (!isAssignedToBot(assigneeLogins(issue.assignees), ctx.userName)) return null;
+  } else if (action === "labeled") {
+    const label = isRecord(payload.label) ? stringValue(payload.label.name) : undefined;
+    if (!hasLabel(label ? [label] : [], ctx.options.workLabel)) return null;
+  } else {
     return null;
   }
 
@@ -123,6 +132,7 @@ export function handleIssueEvent(
       executeMessage: issueTriggerMessage({
         assigner,
         deliveryId,
+        handOff: prHandOffInstruction(ctx),
         number,
         owner: repo.owner,
         repo: repo.repo,
@@ -200,10 +210,12 @@ export async function isIssueAssignedToBot(
       repo,
       issue_number: number,
     });
-    assigned = isAssignedToBot(
-      assigneeLogins(data.assignees),
-      ctx.userName,
-    );
+    const labels = (data.labels ?? [])
+      .map((l) => (typeof l === "string" ? l : (l.name ?? "")))
+      .filter(Boolean);
+    assigned =
+      isAssignedToBot(assigneeLogins(data.assignees), ctx.userName) ||
+      hasLabel(labels, ctx.options.workLabel);
   } catch (error) {
     (ctx.options.logger ?? noopLogger).debug(
       "githubbot_issue_assignment_lookup_failed",
@@ -219,9 +231,22 @@ export async function isIssueAssignedToBot(
   return assigned;
 }
 
+/**
+ * How the agent hands the PR it opens to its own PR-management flow: by
+ * assigning it to the bot's account or, when the deployment uses a work label
+ * (always, for a GitHub App, which can't be assigned), by labeling it.
+ */
+export function prHandOffInstruction(ctx: IssueManagerContext): string {
+  const label = ctx.options.workLabel;
+  return label
+    ? `Add the \`${label}\` label to the PR you open, so you keep managing it through review and CI.`
+    : `Assign the PR you open to @${ctx.userName}, so you keep managing it through review and CI.`;
+}
+
 function issueTriggerMessage(input: {
   assigner: string;
   deliveryId: string;
+  handOff: string;
   number: number;
   owner: string;
   repo: string;
@@ -232,7 +257,7 @@ function issueTriggerMessage(input: {
   const text =
     `You have been assigned GitHub issue ${input.owner}/${input.repo}#${input.number} — ` +
     `"${input.title}" (${input.url}) by @${input.assigner}. Work it now, following ` +
-    `your guidance above, using the gh CLI and git in your sandbox.`;
+    `your guidance above, using the gh CLI and git in your sandbox. ${input.handOff}`;
   return {
     attachments: [],
     author: {
@@ -260,8 +285,7 @@ function issueTriggerMessage(input: {
 type JsonRecord = Record<string, unknown>;
 
 export function isAssignedToBot(assignees: string[], userName: string): boolean {
-  const target = userName.toLowerCase();
-  return assignees.some((login) => login.toLowerCase() === target);
+  return assignees.some((login) => sameLogin(login, userName));
 }
 
 export function assigneeLogins(value: unknown): string[] {

@@ -31,7 +31,8 @@ import {
   managementThreadKey,
   type PrManagerContext,
 } from "./pr-manager";
-import { handleReviewRequest } from "./review";
+import { mentionsHandle } from "./identity";
+import { handleReviewRequest, isReviewTrigger } from "./review";
 import {
   forwardToSessionApi,
   isRetryableSessionApiError,
@@ -61,6 +62,7 @@ import {
 export type {
   Githubbot,
   GithubbotApiMessage,
+  GithubbotAppAuth,
   GithubbotOptions,
   GithubbotThreadState,
 } from "./types";
@@ -71,11 +73,14 @@ const DEDUP_WINDOW = 200;
 
 export function createGithubbot(options: GithubbotOptions): Githubbot {
   const userName = options.userName ?? "github-bot";
+  const mentionHandle = options.mentionHandle ?? userName;
   const logger = options.logger ?? noopLogger;
   const github = createGitHubAdapter({
-    token: options.token,
+    ...githubAuth(options),
     webhookSecret: options.webhookSecret,
-    userName,
+    // The SDK flags a message as a mention by this name. Its match is loose
+    // (`@name\b`), so handlers re-check with mentionsHandle before acting.
+    userName: mentionHandle,
     ...(options.botUserId ? { botUserId: Number(options.botUserId) } : {}),
     ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
     logger,
@@ -104,6 +109,13 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
   // session and is answered in-thread. Subscribe so later non-mention replies in
   // the same thread flow in as context.
   chat.onNewMention(async (thread, message) => {
+    if (!mentionsHandle(message.text, mentionHandle)) {
+      traceLog(options, "githubbot_loose_mention_skipped", undefined, {
+        message_id: message.id,
+        thread_id: thread.id,
+      });
+      return;
+    }
     await handleMessage(thread, message, {
       adapter: github,
       mode: "execute",
@@ -118,7 +130,10 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
   chat.onSubscribedMessage(async (thread, message) => {
     await handleMessage(thread, message, {
       adapter: github,
-      mode: message.isMention === true ? "execute" : "append",
+      mode:
+        message.isMention === true && mentionsHandle(message.text, mentionHandle)
+          ? "execute"
+          : "append",
       options,
       prManagerCtx,
     });
@@ -138,6 +153,7 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
   };
 
   const prManagerCtx: PrManagerContext = {
+    mentionHandle,
     octokit: github.octokit,
     options,
     state,
@@ -176,12 +192,18 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
       } catch (error) {
         const status =
           error instanceof WatchSignalRelayError ? error.status : 502;
+        // api-rs refusing the signal (4xx) won't change on a redelivery, so
+        // don't fail the webhook and drop the bot's own handling of it.
+        const permanent =
+          error instanceof WatchSignalRelayError && error.permanent;
         logger.warn("githubbot_watch_signal_relay_failed", {
           delivery_id: deliveryId,
           event_type: eventType,
           error: errorMessage(error),
+          permanent,
           status,
         });
+        if (permanent) return undefined;
         return new globalThis.Response("watch signal relay failed", { status });
       }
     };
@@ -522,7 +544,7 @@ function routeLifecycleEvent(
   },
 ): Promise<void> | null {
   if (eventType === "pull_request") {
-    if (pullRequestAction(rawBody) === "review_requested") {
+    if (isReviewTrigger(rawBody, input.options)) {
       return handleReviewRequest(rawBody, {
         botUserName: input.botUserName,
         deliveryId: input.deliveryId,
@@ -542,13 +564,21 @@ function routeLifecycleEvent(
   return handleCiEvent(input.prManagerCtx, eventType, rawBody);
 }
 
-function pullRequestAction(rawBody: string): string | undefined {
-  try {
-    const payload = JSON.parse(rawBody) as { action?: unknown };
-    return typeof payload.action === "string" ? payload.action : undefined;
-  } catch {
-    return undefined;
+/** The adapter's auth fields: a fixed-installation GitHub App, or a PAT. */
+function githubAuth(
+  options: GithubbotOptions,
+):
+  | { appId: string; installationId: number; privateKey: string }
+  | { token: string } {
+  if (options.app) {
+    return {
+      appId: options.app.appId,
+      installationId: options.app.installationId,
+      privateKey: options.app.privateKey,
+    };
   }
+  if (options.token) return { token: options.token };
+  throw new Error("githubbot needs either a GitHub token or GitHub App credentials");
 }
 
 /** Verify GitHub's `X-Hub-Signature-256` HMAC over the raw body. */

@@ -47,6 +47,9 @@ Optional GitHub ingress bootstrap (consumed when githubbot.enabled=true):
                                webhook secret (partial config fails fast). Kept
                                distinct from GITHUB_TOKEN (the repo-cache /
                                sandbox tool token) so the bot acts as its own user.
+  GITHUBBOT_APP_PRIVATE_KEY    instead of GITHUBBOT_TOKEN, the PEM private key of
+                               the GitHub App the bot acts as (with
+                               githubbot.app.id / installationId set)
   GITHUBBOT_WEBHOOK_SECRET     signing secret from the GitHub repo/org webhook
   GITHUBBOT_API_KEY            bearer the bot sends to api-rs; auto-generated
                                when absent
@@ -168,8 +171,10 @@ fi
 # GitHub bot config is optional but must be complete: a PAT without the webhook
 # secret (or vice versa) deploys a githubbot that boots and then rejects every
 # delivery, which reads as silence.
-if [[ -n "${GITHUBBOT_TOKEN:-}" || -n "${GITHUBBOT_WEBHOOK_SECRET:-}" ]]; then
-  require_env GITHUBBOT_TOKEN
+if [[ -n "${GITHUBBOT_TOKEN:-}" || -n "${GITHUBBOT_APP_PRIVATE_KEY:-}" || -n "${GITHUBBOT_WEBHOOK_SECRET:-}" ]]; then
+  if [[ -z "${GITHUBBOT_APP_PRIVATE_KEY:-}" ]]; then
+    require_env GITHUBBOT_TOKEN
+  fi
   require_env GITHUBBOT_WEBHOOK_SECRET
 fi
 
@@ -298,10 +303,16 @@ if secret_exists centaur-infra-env; then
       patch_data+=("\"LINEARBOT_API_KEY\":\"$(rand_hex | base64 | tr -d '\n')\"")
     fi
   fi
-  # GitHub bot credentials. The PAT + webhook secret are set whenever present so
-  # they can be rotated; the api-rs bearer is generated once and kept stable.
-  if [[ -n "${GITHUBBOT_TOKEN:-}" ]]; then
-    patch_data+=("\"GITHUBBOT_TOKEN\":\"$(printf '%s' "$GITHUBBOT_TOKEN" | base64 | tr -d '\n')\"")
+  # GitHub bot credentials. The PAT or App key + webhook secret are set whenever
+  # present so they can be rotated; the api-rs bearer is generated once and kept
+  # stable.
+  if [[ -n "${GITHUBBOT_TOKEN:-}" || -n "${GITHUBBOT_APP_PRIVATE_KEY:-}" ]]; then
+    if [[ -n "${GITHUBBOT_TOKEN:-}" ]]; then
+      patch_data+=("\"GITHUBBOT_TOKEN\":\"$(printf '%s' "$GITHUBBOT_TOKEN" | base64 | tr -d '\n')\"")
+    fi
+    if [[ -n "${GITHUBBOT_APP_PRIVATE_KEY:-}" ]]; then
+      patch_data+=("\"GITHUBBOT_APP_PRIVATE_KEY\":\"$(printf '%s' "$GITHUBBOT_APP_PRIVATE_KEY" | base64 | tr -d '\n')\"")
+    fi
     patch_data+=("\"GITHUBBOT_WEBHOOK_SECRET\":\"$(printf '%s' "$GITHUBBOT_WEBHOOK_SECRET" | base64 | tr -d '\n')\"")
     if [[ -n "${GITHUBBOT_API_KEY:-}" ]]; then
       patch_data+=("\"GITHUBBOT_API_KEY\":\"$(printf '%s' "$GITHUBBOT_API_KEY" | base64 | tr -d '\n')\"")
@@ -375,8 +386,13 @@ else
     secret_args+=(--from-literal=LINEARBOT_WEBHOOK_SECRET="$LINEARBOT_WEBHOOK_SECRET")
     secret_args+=(--from-literal=LINEARBOT_API_KEY="${LINEARBOT_API_KEY:-$(rand_hex)}")
   fi
-  if [[ -n "${GITHUBBOT_TOKEN:-}" ]]; then
-    secret_args+=(--from-literal=GITHUBBOT_TOKEN="$GITHUBBOT_TOKEN")
+  if [[ -n "${GITHUBBOT_TOKEN:-}" || -n "${GITHUBBOT_APP_PRIVATE_KEY:-}" ]]; then
+    if [[ -n "${GITHUBBOT_TOKEN:-}" ]]; then
+      secret_args+=(--from-literal=GITHUBBOT_TOKEN="$GITHUBBOT_TOKEN")
+    fi
+    if [[ -n "${GITHUBBOT_APP_PRIVATE_KEY:-}" ]]; then
+      secret_args+=(--from-literal=GITHUBBOT_APP_PRIVATE_KEY="$GITHUBBOT_APP_PRIVATE_KEY")
+    fi
     secret_args+=(--from-literal=GITHUBBOT_WEBHOOK_SECRET="$GITHUBBOT_WEBHOOK_SECRET")
     secret_args+=(--from-literal=GITHUBBOT_API_KEY="${GITHUBBOT_API_KEY:-$(rand_hex)}")
   fi

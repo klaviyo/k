@@ -74,6 +74,19 @@ spec:
             # the deployment's default harness.
             - name: GITHUBBOT_DEFAULT_HARNESS
               value: {{ .Values.sandbox.harnessEngine | quote }}
+{{- if .Values.githubbot.app.id }}
+            # GitHub App auth: the bot acts as <slug>[bot] with installation
+            # tokens minted from the App's private key, on the App's own rate limit.
+            - name: GITHUB_APP_ID
+              value: {{ .Values.githubbot.app.id | int64 | toString | quote }}
+            - name: GITHUB_INSTALLATION_ID
+              value: {{ required "githubbot.app.installationId is required with githubbot.app.id" .Values.githubbot.app.installationId | int64 | toString | quote }}
+            - name: GITHUB_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sGITHUBBOT_APP_PRIVATE_KEY" .Values.secretManager.envPrefix }}
+{{- else }}
             # Personal access token for the bot's GitHub teammate account — kept
             # distinct from the sandbox tool token so the bot acts as its own
             # GitHub user (requestable as a reviewer, @-mentionable).
@@ -82,6 +95,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sGITHUBBOT_TOKEN" .Values.secretManager.envPrefix }}
+{{- end }}
             # githubbot's own webhook signing secret (the GitHub repo/org webhook).
             - name: GITHUB_WEBHOOK_SECRET
               valueFrom:
@@ -100,6 +114,18 @@ spec:
                   key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
             - name: GITHUB_BOT_USERNAME
               value: {{ required "githubbot.userName is required (the bot account's GitHub login)" .Values.githubbot.userName | quote }}
+{{- with .Values.githubbot.mentionHandle }}
+            - name: GITHUBBOT_MENTION_HANDLE
+              value: {{ . | quote }}
+{{- end }}
+{{- with .Values.githubbot.workLabel }}
+            - name: GITHUBBOT_WORK_LABEL
+              value: {{ . | quote }}
+{{- end }}
+{{- with .Values.githubbot.reviewLabel }}
+            - name: GITHUBBOT_REVIEW_LABEL
+              value: {{ . | quote }}
+{{- end }}
             # v2 PR self-management knobs.
             - name: GITHUBBOT_AUTO_MERGE
               value: {{ .Values.githubbot.autoMerge | quote }}

@@ -7,9 +7,15 @@ and the bot answers *in the thread* with a comment. It's built on the official
 the session logic (`session-api.ts`) and rendering are the same as the other bots; the Rust `api-rs`
 control plane is unchanged (`github:…` thread keys flow through identically).
 
-The bot acts as a **real GitHub teammate**: it authenticates with a personal access token on a
-dedicated machine-user account, so it can be `@`-mentioned, assigned, and **requested as a
-reviewer** like any other collaborator.
+The bot acts as one of two GitHub identities:
+
+- a **teammate account**: a personal access token on a dedicated machine user, which can be
+  `@`-mentioned, assigned, and **requested as a reviewer** like any other collaborator;
+- a **GitHub App**: the bot acts as `<slug>[bot]` with short-lived installation tokens. It gets the
+  App's own rate limit and needs no token rotation, but GitHub won't let anyone assign an App,
+  request its review, or `@`-mention it. So an App deployment sets a **mention handle** the bot
+  matches in comment text itself (any name no real account uses), and **labels** that stand in for
+  assignment and review requests. See [Auth](#auth).
 
 ## Behavior
 
@@ -21,7 +27,9 @@ reviewer** like any other collaborator.
   at; for a **PR conversation thread** the agent is pointed at `gh pr view`/`gh pr diff` to fetch the
   PR itself. A 👀 reaction acks the triggering comment while the bot works, settling to 🚀 / 😕. The
   reply is one comment: the answer with the chain-of-thought folded into a collapsed `<details>`
-  section. Mention detection is the adapter's (matches the bot account's `@username`). Only authors
+  section. A comment counts as a mention when it has a standalone `@<handle>`
+(`GITHUBBOT_MENTION_HANDLE`, default the bot's login): `@k` doesn't match `@k-team`, `@kyle` or
+`foo@k.com`, nor a handle quoted in inline code or a code block. Only authors
   whose GitHub `author_association` is allowed (default `OWNER` / `MEMBER` / `COLLABORATOR`) can drive
   a turn — the agent runs in a write-capable sandbox and posts its transcript back, so untrusted
   commenters can't steer it. Widen or open it with `GITHUBBOT_ALLOWED_AUTHOR_ASSOCIATIONS` (`*` allows
@@ -36,7 +44,8 @@ reviewer** like any other collaborator.
   hold off" is seen by the next turn. The bot's own comments are skipped (loop guard) and inactive
   threads are ignored.
 - **Requesting the bot's review on a PR** (`pull_request` / `review_requested` targeting the bot
-  account — or a **team the bot belongs to**, whose membership is checked and briefly cached) → a
+  account — or a **team the bot belongs to**, whose membership is checked and briefly cached — or
+  adding the `GITHUBBOT_REVIEW_LABEL` label, the App equivalent) → a
   review turn runs on a **dedicated, isolated session thread**
   (`github-review:{owner}/{repo}:{prNumber}`) — kept separate from the PR conversation so reviews
   never share a sandbox with chit-chat, but persistent per PR so a re-request builds on the prior
@@ -47,10 +56,11 @@ reviewer** like any other collaborator.
   deployment can **fully replace** via `GITHUBBOT_REVIEW_PROMPT` / `GITHUBBOT_REVIEW_PROMPT_FILE`
   (the override is used verbatim, so org conventions supersede ours wholesale; for Splits this is
   where the overlay supplies its review guide). Webhook redeliveries are de-duplicated by delivery id.
-- **Assigning an issue to the bot** (`issues` / `assigned` to the bot account) → an autonomous work
-  turn runs on a **dedicated, isolated session thread** (`github-issue:{owner}/{repo}:{n}`): the agent
-  reads the issue, implements a fix in its sandbox, and opens a PR (self-assigning it so it then
-  manages that PR toward merge). Like reviews, this lifecycle event is handled directly (githubbot
+- **Assigning an issue to the bot** (`issues` / `assigned` to the bot account, or `labeled` with
+  `GITHUBBOT_WORK_LABEL`) → an autonomous work turn runs on a **dedicated, isolated session thread**
+  (`github-issue:{owner}/{repo}:{n}`): the agent reads the issue, implements a fix in its sandbox,
+  and opens a PR (assigning it to the bot, or labeling it with the work label, so it then manages
+  that PR toward merge). Like reviews, this lifecycle event is handled directly (githubbot
   verifies the signature) and de-duplicated by delivery id. The **issue-work methodology** is a
   bundled, standalone default (`src/issue-prompt.ts`) that a deployment can **fully replace** via
   `GITHUBBOT_ISSUE_PROMPT` / `GITHUBBOT_ISSUE_PROMPT_FILE` (used verbatim, like the review prompt).
@@ -61,12 +71,18 @@ reviewer** like any other collaborator.
 
 ## PR self-management (v2)
 
-For PRs the bot **owns** — i.e. **assigned to the bot account** — githubbot drives the PR toward merge
-by reacting to lifecycle webhooks. Ownership is purely an assignment mechanism: assign a PR to the bot
-to have it take over, and unassign to hand it back. It only ever acts on owned PRs, and on a dedicated
+For PRs the bot **owns** — i.e. **assigned to the bot account**, or carrying `GITHUBBOT_WORK_LABEL` —
+githubbot drives the PR toward merge by reacting to lifecycle webhooks. Ownership is an explicit
+hand-off: assign the PR to the bot (or add the label) to have it take over, and unassign it (or
+remove the label) to hand it back. It only ever acts on owned PRs, and on a dedicated
 management thread (`github-manage:{owner}/{repo}:{n}`); the agent does its GitHub writes via `gh`.
 
-- **Take over on assign.** Being assigned a PR is the explicit signal to take it over, so the bot
+- **Rate-limit budget.** Every PR and CI event in an installed repo reaches the bot, and most are for
+  PRs it doesn't own. It reads ownership from the PR event payload (which carries assignees and
+  labels) and caches it, so CI events for unowned PRs make no API call, and it skips the
+  commit-to-PR lookup for CI runs on the default branch. Still, install the bot only on the repos
+  it should work in.
+- **Take over on assign.** Being assigned a PR (or given the work label) is the explicit signal to take it over, so the bot
   immediately evaluates CI (fixing red or merging green) rather than waiting for the next lifecycle
   event.
 - **Fix CI.** When **all** checks for a head SHA are settled (not per failing job — interwoven jobs
@@ -132,17 +148,33 @@ sandbox. Both assume the **single replica** the chart runs (`replicaCount: 1`).
 
 ## Auth
 
-A personal access token for the bot's GitHub teammate account is required (`GITHUB_TOKEN`). As a
-normal user account it is natively mentionable, assignable, and requestable as a reviewer, and the
-token inherits that user's permissions. Scopes: **`repo`** (read PRs/issues, post and edit comments,
+**Teammate account.** A personal access token for the bot's GitHub teammate account
+(`GITHUB_TOKEN`). As a normal user account it is natively mentionable, assignable, and requestable
+as a reviewer, and the token inherits that user's permissions. Scopes: **`repo`** (read PRs/issues, post and edit comments,
 add reactions) — and, when the agent pushes branches or opens PRs from its sandbox, **`workflow`**.
 
 Keep this distinct from the `GITHUB_TOKEN` used by the repo-cache / sandbox tooling — that one is the
 agent's git-operations token; this one is the bot's own identity. The chart wires githubbot's token
 from a separate `GITHUBBOT_TOKEN` secret key to avoid collision.
 
-GitHub App auth is also supported by the adapter (`GITHUB_APP_ID` / `GITHUB_PRIVATE_KEY`), but the
-PAT-teammate model is what we run.
+**GitHub App.** Set `GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID` and `GITHUB_PRIVATE_KEY` (PEM)
+instead of `GITHUB_TOKEN`; `GITHUB_BOT_USERNAME` is then `<slug>[bot]`. One fixed installation:
+install the App on one org (or on selected repos within it). The App needs read and write on
+Issues and Pull requests (to comment and react), read and write on Contents if the bot merges PRs
+and deletes their branches, read on Checks, Actions and Metadata, and the webhook events below.
+Because nobody can assign, review-request or `@`-mention an App, also set:
+
+- `GITHUBBOT_MENTION_HANDLE`: the name after `@` the bot answers to, e.g. `k`. Pick a name with no
+  GitHub account, so a mention pings nobody.
+- `GITHUBBOT_WORK_LABEL`: e.g. `agent-k`. Labeling an issue starts issue work; a labeled PR is managed
+  toward merge.
+- `GITHUBBOT_REVIEW_LABEL`: e.g. `agent-k:review`. Labeling a PR asks for a review. Remove and re-add
+  it to ask again.
+
+The sandbox's own `GITHUB_TOKEN` (git push, `gh`) is separate. Until it also uses the App, the PRs
+and commits the agent makes are authored by that token's account, so the CI-fix back-off (which
+skips red CI on commits the bot didn't author) treats them as a human's. A PR handed over with the
+work label is still taken over at once.
 
 Webhook events to subscribe: **Issue comments**, **Pull request review comments**, **Issues**, **Pull
 requests**, **Pull request reviews**, **Check runs**, **Check suites**, and **Workflow runs**
@@ -152,9 +184,13 @@ requests**, **Pull request reviews**, **Check runs**, **Check suites**, and **Wo
 
 | Var | Required | Notes |
 |-----|----------|-------|
-| `GITHUB_TOKEN` | ✅ | PAT for the bot's teammate account. |
+| `GITHUB_TOKEN` | ✅ (PAT mode) | PAT for the bot's teammate account. |
+| `GITHUB_APP_ID` / `GITHUB_INSTALLATION_ID` / `GITHUB_PRIVATE_KEY` | ✅ (App mode) | GitHub App credentials, instead of `GITHUB_TOKEN`. A literal `\n` in the key is read as a newline. |
 | `GITHUB_WEBHOOK_SECRET` | ✅ | Webhook signing secret (or `GITHUBBOT_WEBHOOK_SECRET`). |
-| `GITHUB_BOT_USERNAME` | ✅ | The bot account's GitHub login — drives `@`-mention and requested-reviewer matching (or `GITHUBBOT_USER_NAME`). |
+| `GITHUB_BOT_USERNAME` | ✅ | The bot account's GitHub login (`<slug>[bot]` for an App) — matched against assignees, requested reviewers and comment/commit authors (or `GITHUBBOT_USER_NAME`). |
+| `GITHUBBOT_MENTION_HANDLE` | — | What people write after `@` to address the bot. Default: the login. Required in practice for an App. |
+| `GITHUBBOT_WORK_LABEL` | — | Label that hands an issue (issue work) or PR (management) to the bot, alongside assignment. |
+| `GITHUBBOT_REVIEW_LABEL` | — | Label that asks the bot to review a PR, alongside review requests. |
 | `GITHUBBOT_DATABASE_URL` | ✅ | Postgres for chat-SDK state (falls back to `DATABASE_URL` / `POSTGRES_URL`). |
 | `CENTAUR_API_URL` | — | api-rs control plane, default `http://127.0.0.1:8080`. |
 | `GITHUBBOT_API_KEY` | — | Dedicated bearer sent to api-rs. |
@@ -184,6 +220,7 @@ requests**, **Pull request reviews**, **Check runs**, **Check suites**, and **Wo
 
 `bun test test` — unit tests for the override flag parser, the GitHub thread-key parsing / context
 preamble, the review-request trigger gating (incl. team requests), the issue-assignment gating, the
-v2 PR-manager decision logic (CI evaluation, centaur-skip checks, the Actions fallback for unreadable check detail, assignment-based ownership, merge
+v2 PR-manager decision logic (CI evaluation, centaur-skip checks, the Actions fallback for unreadable check detail, assignment- and label-based ownership, the rate-limit guards, merge
 gating, the CI-fix counter / escalation, and the merge-claim release-on-failure), the
-author-association gate, body mentions, and the per-session serialization queue.
+author-association gate, mention-handle matching, label triggers, body mentions, and the
+per-session serialization queue.

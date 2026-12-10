@@ -2,6 +2,7 @@ import type { GitHubAdapter } from "@chat-adapter/github";
 import type { StateAdapter } from "chat";
 import { backgroundWaitUntil } from "./context";
 import { resolveAllowedAuthorAssociations } from "./authorization";
+import { hasLabel, sameLogin } from "./identity";
 import { reactWorkingOnReview, settleReviewReaction } from "./reactions";
 import { runTurnStream, turnOutputChars } from "./turn";
 import {
@@ -34,9 +35,12 @@ import { errorMessage, noopLogger, nowMs, stringValue, traceLog } from "./utils"
 type Octokit = GitHubAdapter["octokit"];
 
 export type PrManagerContext = {
+  /** What people write after `@` to address the bot (see identity.ts). */
+  mentionHandle: string;
   octokit: Octokit;
   options: GithubbotOptions;
   state: StateAdapter;
+  /** The bot's GitHub login (see identity.ts). */
   userName: string;
 };
 
@@ -49,16 +53,22 @@ const DEFAULT_CI_FIX_MAX_ATTEMPTS = 3;
 // ---------------------------------------------------------------------------
 
 /**
- * A PR is bot-owned when the bot is one of its assignees. Ownership is purely an
- * assignment mechanism: assign the PR to the bot to have it manage the PR toward
- * merge (and unassign to hand it back).
+ * A PR is bot-owned when the bot is one of its assignees, or when it carries the
+ * deployment's work label. Ownership is purely an explicit hand-off: assign the
+ * PR to the bot (or add the label) to have it manage the PR toward merge, and
+ * unassign it (or remove the label) to hand it back. A GitHub App can't be
+ * assigned, so an App deployment uses the label.
  */
 export function isOwnedPr(input: {
   assignees: string[];
+  labels?: string[];
   userName: string;
+  workLabel?: string;
 }): boolean {
-  const target = input.userName.toLowerCase();
-  return input.assignees.some((login) => login.toLowerCase() === target);
+  return (
+    input.assignees.some((login) => sameLogin(login, input.userName)) ||
+    hasLabel(input.labels ?? [], input.workLabel)
+  );
 }
 
 export type MergeDecision =
@@ -260,26 +270,85 @@ export async function isPrOwned(
   repo: string,
   number: number,
 ): Promise<boolean> {
-  const cacheKey = `${ctx.options.stateKeyPrefix ?? "centaur-githubbot"}:owned-cache:${owner}/${repo}#${number}`;
   try {
-    const cached = await ctx.state.get<string>(cacheKey);
+    const cached = await ctx.state.get<string>(
+      ownershipCacheKey(ctx, owner, repo, number),
+    );
     if (cached === "1") return true;
     if (cached === "0") return false;
   } catch {
     // fall through to a live lookup
   }
   const pr = await fetchPr(ctx, owner, repo, number);
-  const owned = pr ? owns(ctx, pr) : false;
-  try {
-    await ctx.state.set(cacheKey, owned ? "1" : "0", OWNED_CACHE_TTL_MS);
-  } catch {
-    // best-effort cache
-  }
+  // A failed lookup isn't cached, so the next event retries it.
+  if (!pr) return false;
+  const owned = owns(ctx, pr);
+  await cacheOwnership(ctx, owner, repo, number, owned);
   return owned;
 }
 
-function owns(ctx: PrManagerContext, pr: PullRequestSummary): boolean {
-  return isOwnedPr({ assignees: pr.assignees, userName: ctx.userName });
+function owns(
+  ctx: PrManagerContext,
+  pr: Pick<PullRequestSummary, "assignees" | "labels">,
+): boolean {
+  return isOwnedPr({
+    assignees: pr.assignees,
+    labels: pr.labels,
+    userName: ctx.userName,
+    workLabel: ctx.options.workLabel,
+  });
+}
+
+/**
+ * Ownership read straight from a webhook's `pull_request` object, which carries
+ * the PR's assignees and labels. Lets a lifecycle event for a PR the bot doesn't
+ * own return without an API call, and refreshes the ownership cache that CI
+ * events read. Null when the payload lacks either field (so it can't decide).
+ */
+async function ownsFromPayload(
+  ctx: PrManagerContext,
+  owner: string,
+  repo: string,
+  prNode: JsonRecord,
+): Promise<boolean | null> {
+  const number = numberValue(prNode.number);
+  if (number === undefined) return null;
+  if (!Array.isArray(prNode.assignees) || !Array.isArray(prNode.labels)) return null;
+  const owned = owns(ctx, {
+    assignees: assigneeLogins(prNode.assignees as ({ login?: string } | null)[]),
+    labels: (prNode.labels as unknown[])
+      .map((l) => (isRecord(l) ? stringValue(l.name) : undefined))
+      .filter((name): name is string => !!name),
+  });
+  await cacheOwnership(ctx, owner, repo, number, owned);
+  return owned;
+}
+
+function ownershipCacheKey(
+  ctx: PrManagerContext,
+  owner: string,
+  repo: string,
+  number: number,
+): string {
+  return `${ctx.options.stateKeyPrefix ?? "centaur-githubbot"}:owned-cache:${owner}/${repo}#${number}`;
+}
+
+async function cacheOwnership(
+  ctx: PrManagerContext,
+  owner: string,
+  repo: string,
+  number: number,
+  owned: boolean,
+): Promise<void> {
+  try {
+    await ctx.state.set(
+      ownershipCacheKey(ctx, owner, repo, number),
+      owned ? "1" : "0",
+      OWNED_CACHE_TTL_MS,
+    );
+  } catch {
+    // best-effort cache
+  }
 }
 
 /** `pull_request` lifecycle (non-review_requested actions). */
@@ -298,14 +367,17 @@ export async function handlePullRequestEvent(
   if (number === undefined) return;
   if (action === "closed") return; // nothing to drive once closed/merged.
 
+  // Most PR events in a busy repo are for PRs the bot doesn't own; the payload
+  // says so without an API call.
+  if ((await ownsFromPayload(ctx, repo.owner, repo.repo, prNode)) === false) return;
   const pr = await fetchPr(ctx, repo.owner, repo.repo, number);
   if (!pr || !owns(ctx, pr)) return;
-  // Being assigned the PR is the explicit signal to take it over: evaluate CI now
-  // (forcing past the human-commit back-off — the assignment is a human handing
-  // it to us) so an already-red or already-green PR is acted on immediately,
-  // rather than only on the next lifecycle event. processCi fixes red CI or merges
-  // when green.
-  if (action === "assigned") {
+  // Being assigned the PR (or given the work label) is the explicit signal to
+  // take it over: evaluate CI now (forcing past the human-commit back-off — a
+  // human is handing it to us) so an already-red or already-green PR is acted on
+  // immediately, rather than only on the next lifecycle event. processCi fixes
+  // red CI or merges when green.
+  if (action === "assigned" || isWorkLabelEvent(ctx, payload)) {
     await processCi(ctx, repo.owner, repo.repo, number, pr.headSha, true);
     return;
   }
@@ -352,10 +424,11 @@ export async function handleReviewEvent(
     );
   }
 
+  if ((await ownsFromPayload(ctx, repo.owner, repo.repo, prNode)) === false) return;
   const pr = await fetchPr(ctx, repo.owner, repo.repo, number);
   if (!pr || !owns(ctx, pr)) return;
   // Never act on the bot's own review (it shouldn't review its own PRs anyway).
-  if (reviewer && reviewer.toLowerCase() === ctx.userName.toLowerCase()) return;
+  if (sameLogin(reviewer, ctx.userName)) return;
 
   // Same trust gate as the comment path: an untrusted reviewer must not steer
   // a write-capable turn or drive the merge signal on a bot-owned PR.
@@ -412,6 +485,11 @@ export async function handleCiEvent(
     target.headSha,
   );
   if (emission) backgroundWaitUntil(emission);
+  // GitHub lists the PRs a CI run belongs to in the payload. When it lists none,
+  // look them up by commit — except for a run on the default branch, which is a
+  // post-merge build with no open PR to drive. In a busy repo that's most CI
+  // events, and looking each one up exhausts the API rate limit.
+  if (target.prNumbers.length === 0 && target.onDefaultBranch) return;
   const prNumbers =
     target.prNumbers.length > 0
       ? target.prNumbers
@@ -432,6 +510,10 @@ async function processCi(
   force = false,
   knownEvaluation?: CiEvaluation | null,
 ): Promise<void> {
+  // Cached, and kept fresh by every PR lifecycle event, so CI for PRs the bot
+  // doesn't own costs no API call. A forced takeover has just confirmed
+  // ownership from the PR itself.
+  if (!force && !(await isPrOwned(ctx, owner, repo, number))) return;
   const pr = await fetchPr(ctx, owner, repo, number);
   if (!pr || !owns(ctx, pr)) return;
   // Ignore CI for a SHA that's already been superseded by a newer push.
@@ -469,7 +551,7 @@ async function processCi(
   // human has explicitly handed it over and we fix it regardless of who pushed).
   if (!force) {
     const headAuthor = await commitAuthor(ctx, owner, repo, headSha);
-    if (headAuthor && headAuthor.toLowerCase() !== ctx.userName.toLowerCase()) {
+    if (headAuthor && !sameLogin(headAuthor, ctx.userName)) {
       traceLog(ctx.options, "githubbot_ci_human_commit_skipped", trace, {
         author: headAuthor,
       });
@@ -876,10 +958,18 @@ function repoFromPayload(
 function ciTarget(
   eventType: string,
   payload: JsonRecord,
-): { headSha: string; prNumbers: number[] } | null {
+): { headSha: string; onDefaultBranch: boolean; prNumbers: number[] } | null {
+  const defaultBranch = isRecord(payload.repository)
+    ? stringValue(payload.repository.default_branch)
+    : undefined;
   if (eventType === "status") {
     const headSha = stringValue(payload.sha);
-    return headSha ? { headSha, prNumbers: [] } : null;
+    const branches = Array.isArray(payload.branches) ? payload.branches : [];
+    const onDefaultBranch =
+      !!defaultBranch &&
+      branches.length > 0 &&
+      branches.every((b) => isRecord(b) && stringValue(b.name) === defaultBranch);
+    return headSha ? { headSha, onDefaultBranch, prNumbers: [] } : null;
   }
   const node =
     eventType === "check_run"
@@ -892,6 +982,11 @@ function ciTarget(
   if (!isRecord(node)) return null;
   const headSha = stringValue(node.head_sha);
   if (!headSha) return null;
+  // check_run nests the branch under its suite; the others carry it directly.
+  const headBranch =
+    stringValue(node.head_branch) ??
+    (isRecord(node.check_suite) ? stringValue(node.check_suite.head_branch) : undefined);
+  const onDefaultBranch = !!defaultBranch && headBranch === defaultBranch;
   const prs = node.pull_requests;
   const prNumbers: number[] = [];
   if (Array.isArray(prs)) {
@@ -900,7 +995,14 @@ function ciTarget(
       if (n !== undefined) prNumbers.push(n);
     }
   }
-  return { headSha, prNumbers };
+  return { headSha, onDefaultBranch, prNumbers };
+}
+
+/** A `labeled` event that added the deployment's work label. */
+function isWorkLabelEvent(ctx: PrManagerContext, payload: JsonRecord): boolean {
+  if (stringValue(payload.action) !== "labeled") return false;
+  const label = isRecord(payload.label) ? stringValue(payload.label.name) : undefined;
+  return hasLabel(label ? [label] : [], ctx.options.workLabel);
 }
 
 function makeTrace(threadKey: string, messageId: string): GithubbotTrace {

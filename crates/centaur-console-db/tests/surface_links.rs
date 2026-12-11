@@ -1,6 +1,6 @@
 use centaur_console_db::areas::{
     auth_pages::{SsoIdentity, link_or_provision_user},
-    automation::slack_policy_for_user,
+    automation::{sandbox_permissions, slack_policy_for_user},
     principals::{PrincipalWrite, upsert_principal},
     surface_links::{
         LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link,
@@ -592,7 +592,8 @@ async fn conflicting_or_deleted_link_revokes_identity_derived_access() {
 }
 
 #[tokio::test]
-async fn linear_verified_email_links_user_and_resolves_console_user_requester_with_owner_only_grant() {
+async fn linear_verified_email_links_user_and_resolves_console_user_requester_with_owner_only_grant()
+ {
     let Some(pool) = common::database().await else {
         return;
     };
@@ -681,7 +682,7 @@ async fn linear_verified_email_links_user_and_resolves_console_user_requester_wi
         second.outcome,
         LinkOutcome::AlreadyLinked { repaired: false }
     );
-    assert_eq!(second.principal, Some(requester));
+    assert_eq!(second.principal, Some(requester.clone()));
 
     // A different Linear subject claiming the same Console user conflicts.
     let conflict = resolve_verified_linear_requester(
@@ -694,4 +695,101 @@ async fn linear_verified_email_links_user_and_resolves_console_user_requester_wi
     .unwrap();
     assert_eq!(conflict.outcome, LinkOutcome::Conflict);
     assert!(conflict.principal.is_none());
+
+    // Add a token_broker secret_source and tool label (matching live OAuth
+    // flow) and verify sandbox_permissions surfaces the requester's
+    // owner_only + always_available credential on a Linear ticket principal.
+    sqlx::query(
+        "UPDATE static_secrets SET labels = '{\"centaur-tool\":\"runlayer\"}'::jsonb WHERE id = $1",
+    )
+    .bind(secret_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO secret_sources (static_secret_id, broker_credential_id, source_type, created_at, updated_at)
+         SELECT id, broker_credential_id, 'token_broker', now(), now()
+         FROM static_secrets WHERE id = $1",
+    )
+    .bind(secret_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (ticket_principal, _) = upsert_principal(
+        &pool,
+        &format!("linear-issue-{nonce}"),
+        &PrincipalWrite {
+            name: Some(Some(format!("Issue {nonce}"))),
+            kind: Some(Some("linear_issue".to_owned())),
+            ..PrincipalWrite::default()
+        },
+        owner,
+    )
+    .await
+    .unwrap();
+
+    let without_requester = sandbox_permissions(&pool, ticket_principal.row.id, None)
+        .await
+        .unwrap()
+        .expect("ticket principal permissions");
+    assert!(without_requester.oauth_credentials.is_empty());
+    assert!(
+        !without_requester
+            .connected_tools
+            .contains(&"runlayer".to_owned())
+    );
+
+    let with_requester = sandbox_permissions(&pool, ticket_principal.row.id, Some(requester.id))
+        .await
+        .unwrap()
+        .expect("ticket + requester permissions");
+    assert_eq!(with_requester.oauth_credentials.len(), 1);
+    assert_eq!(
+        with_requester.oauth_credentials[0].slug,
+        format!("runlayer-{nonce}")
+    );
+    assert!(
+        with_requester
+            .connected_tools
+            .contains(&"runlayer".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn linear_requester_provisioning_succeeds_on_read_only_default_pool() {
+    let Some(admin_pool) = common::database().await else {
+        return;
+    };
+    let url = std::env::var("CONSOLE_DB_TEST_DATABASE_URL").expect("database url set");
+    let ro_options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("valid postgres url")
+        .options([("default_transaction_read_only", "on")]);
+    let ro_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(ro_options)
+        .await
+        .expect("connect read-only default pool");
+
+    let nonce = format!("{:016x}", rand::random::<u64>());
+    let email = format!("linear-ro-{nonce}@example.com");
+    let owner = user(&admin_pool, &email, "active").await;
+    sso(&admin_pool, owner, &email, true).await;
+
+    let subject = format!("lin-ro-{nonce}");
+    let linked =
+        resolve_verified_linear_requester(&ro_pool, &subject, &email, &["example.com".to_owned()])
+            .await
+            .expect(
+                "provisioning console_user principal must succeed even on read-only default pool",
+            );
+    assert_eq!(linked.outcome, LinkOutcome::Linked);
+    let requester = linked.principal.expect("console_user principal");
+
+    let second =
+        resolve_verified_linear_requester(&ro_pool, &subject, &email, &["example.com".to_owned()])
+            .await
+            .expect("repeat turn must also succeed on read-only default pool");
+    assert_eq!(second.principal, Some(requester));
 }

@@ -3611,6 +3611,7 @@ pub struct PermissionsPayload {
 pub async fn sandbox_permissions(
     pool: &PgPool,
     principal_id: i64,
+    requester_principal_id: Option<i64>,
 ) -> Result<Option<SandboxPermissions>> {
     let Some(principal) = sqlx::query_as(
         "SELECT id, foreign_id, name, kind, sandbox_repo_cache, \
@@ -3624,14 +3625,18 @@ pub async fn sandbox_permissions(
     else {
         return Ok(None);
     };
-    let Some(config) = crate::principals::effective_config(pool, principal_id).await? else {
+    let Some(config) =
+        crate::principals::effective_config_for_sandbox(pool, principal_id, requester_principal_id)
+            .await?
+    else {
         return Ok(None);
     };
     Ok(Some(SandboxPermissions {
         principal,
         slack_channel_permissions: slack_channel_permission_payload(pool, principal_id).await?,
-        oauth_credentials: oauth_credential_payload(pool, principal_id).await?,
-        connected_tools: connected_tool_names(pool, principal_id).await?,
+        oauth_credentials: oauth_credential_payload(pool, principal_id, requester_principal_id)
+            .await?,
+        connected_tools: connected_tool_names(pool, principal_id, requester_principal_id).await?,
         permissions: PermissionsPayload {
             secrets: config.secrets,
             transforms: config.transforms,
@@ -3694,19 +3699,57 @@ struct SlackChannelPermissionRow {
     history_enabled: bool,
 }
 
-/// The principal's OAuth credentials.
+/// The principal's effective OAuth credentials, including any eligible
+/// `always_available` personal OAuth grants contributed by the current turn's
+/// `requester_principal_id` (matching `effective_credentials.sql`).
 async fn oauth_credential_payload(
     pool: &PgPool,
     principal_id: i64,
+    requester_principal_id: Option<i64>,
 ) -> Result<Vec<OauthCredentialPayload>> {
     let rows: Vec<OauthCredentialRow> = sqlx::query_as(
-        "WITH effective_grants AS ( \
-             SELECT g.static_secret_id, g.priority FROM grants g \
+        "WITH candidate_grants AS ( \
+             SELECT g.* FROM grants g \
              WHERE g.principal_id = $1 AND g.static_secret_id IS NOT NULL \
              UNION ALL \
-             SELECT g.static_secret_id, g.priority FROM effective_principal_roles pr \
+             SELECT g.* FROM effective_principal_roles pr \
              JOIN grants g ON g.role_id = pr.role_id \
              WHERE pr.principal_id = $1 AND g.static_secret_id IS NOT NULL \
+             UNION ALL \
+             SELECT g.* FROM grants g \
+             JOIN static_secrets ss ON ss.id = g.static_secret_id \
+             JOIN broker_credentials bc ON bc.id = ss.broker_credential_id \
+             JOIN oauth_apps oa ON oa.id = bc.oauth_app_id AND oa.always_available \
+             JOIN secret_sources requester_source \
+               ON requester_source.static_secret_id = ss.id \
+              AND requester_source.broker_credential_id = bc.id \
+              AND requester_source.source_type = 'token_broker' \
+             WHERE $2::bigint IS NOT NULL \
+               AND g.principal_id = $2 \
+               AND g.role_id IS NULL \
+         ), effective_grants AS ( \
+             SELECT g.static_secret_id, g.priority FROM candidate_grants g \
+             LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id \
+             LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id \
+             LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id \
+             LEFT JOIN principals actor ON actor.id = COALESCE($2, $1) \
+             LEFT JOIN principals grantee ON grantee.id = g.principal_id AND g.requires_slack_actor_link \
+             WHERE (NOT g.requires_slack_actor_link OR ( \
+                 grantee.kind = 'slack_dm' AND grantee.console_user_id = bc.created_by_id \
+                 AND linked_slack_console_user(grantee.slack_user_id, grantee.slack_team_id) = bc.created_by_id \
+             )) AND (oa.owner_only IS NOT TRUE OR ( \
+                 NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND ( \
+                     (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR \
+                     (actor.kind = 'slack_dm' AND actor.console_user_id = bc.created_by_id \
+                         AND linked_slack_console_user(actor.slack_user_id, actor.slack_team_id) = bc.created_by_id) OR \
+                     (actor.kind NOT IN ('console_user', 'slack_dm') AND EXISTS ( \
+                         SELECT 1 FROM unambiguous_slack_user_identities ui \
+                         WHERE ui.user_id = bc.created_by_id \
+                           AND lower(ui.subject) = lower(trim(actor.slack_user_id)) \
+                           AND lower(ui.team_id) = lower(trim(actor.slack_team_id)) \
+                     )) \
+                 ) \
+             )) \
          ), granted AS ( \
              SELECT static_secret_id, MAX(priority) AS priority \
              FROM effective_grants GROUP BY static_secret_id \
@@ -3720,6 +3763,7 @@ async fn oauth_credential_payload(
          ORDER BY oa.slug ASC, coalesce(bc.provider_email, '') ASC, bc.id ASC",
     )
     .bind(principal_id)
+    .bind(requester_principal_id)
     .fetch_all(pool)
     .await?;
     let mut credentials = Vec::with_capacity(rows.len());
@@ -3764,14 +3808,54 @@ struct OauthCredentialRow {
     scopes: Value,
 }
 
-/// The `centaur-tool` label of every granted credential.
-async fn connected_tool_names(pool: &PgPool, principal_id: i64) -> Result<Vec<String>> {
+/// The `centaur-tool` label of every granted credential, including eligible
+/// `always_available` requester credentials.
+async fn connected_tool_names(
+    pool: &PgPool,
+    principal_id: i64,
+    requester_principal_id: Option<i64>,
+) -> Result<Vec<String>> {
     let rows: Vec<Value> = sqlx::query_scalar(
-        "WITH effective_grants AS ( \
+        "WITH candidate_grants AS ( \
              SELECT * FROM grants WHERE principal_id = $1 \
              UNION ALL \
              SELECT g.* FROM effective_principal_roles pr JOIN grants g ON g.role_id = pr.role_id \
              WHERE pr.principal_id = $1 \
+             UNION ALL \
+             SELECT g.* FROM grants g \
+             JOIN static_secrets ss ON ss.id = g.static_secret_id \
+             JOIN broker_credentials bc ON bc.id = ss.broker_credential_id \
+             JOIN oauth_apps oa ON oa.id = bc.oauth_app_id AND oa.always_available \
+             JOIN secret_sources requester_source \
+               ON requester_source.static_secret_id = ss.id \
+              AND requester_source.broker_credential_id = bc.id \
+              AND requester_source.source_type = 'token_broker' \
+             WHERE $2::bigint IS NOT NULL \
+               AND g.principal_id = $2 \
+               AND g.role_id IS NULL \
+         ), effective_grants AS ( \
+             SELECT g.* FROM candidate_grants g \
+             LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id \
+             LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id \
+             LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id \
+             LEFT JOIN principals actor ON actor.id = COALESCE($2, $1) \
+             LEFT JOIN principals grantee ON grantee.id = g.principal_id AND g.requires_slack_actor_link \
+             WHERE (NOT g.requires_slack_actor_link OR ( \
+                 grantee.kind = 'slack_dm' AND grantee.console_user_id = bc.created_by_id \
+                 AND linked_slack_console_user(grantee.slack_user_id, grantee.slack_team_id) = bc.created_by_id \
+             )) AND (oa.owner_only IS NOT TRUE OR ( \
+                 NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND ( \
+                     (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR \
+                     (actor.kind = 'slack_dm' AND actor.console_user_id = bc.created_by_id \
+                         AND linked_slack_console_user(actor.slack_user_id, actor.slack_team_id) = bc.created_by_id) OR \
+                     (actor.kind NOT IN ('console_user', 'slack_dm') AND EXISTS ( \
+                         SELECT 1 FROM unambiguous_slack_user_identities ui \
+                         WHERE ui.user_id = bc.created_by_id \
+                           AND lower(ui.subject) = lower(trim(actor.slack_user_id)) \
+                           AND lower(ui.team_id) = lower(trim(actor.slack_team_id)) \
+                     )) \
+                 ) \
+             )) \
          ) \
          SELECT labels FROM ( \
              SELECT ss.labels FROM effective_grants g \
@@ -3793,6 +3877,7 @@ async fn connected_tool_names(pool: &PgPool, principal_id: i64) -> Result<Vec<St
          ) grantables",
     )
     .bind(principal_id)
+    .bind(requester_principal_id)
     .fetch_all(pool)
     .await?;
     let mut tools: Vec<String> = rows

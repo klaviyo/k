@@ -164,6 +164,16 @@ impl AppState {
             .or_else(|| self.console_write_db.clone())
     }
 
+    /// The writable (or read-only fallback) Console pool, when one is
+    /// configured. Prefer this for turn-path surface-link and principal
+    /// provisioning writes so transactions do not inherit
+    /// `default_transaction_read_only = on`.
+    pub(crate) fn console_write_db_optional(&self) -> Option<PgPool> {
+        self.console_write_db
+            .clone()
+            .or_else(|| self.console_db.clone())
+    }
+
     pub(crate) fn console_session_db(&self) -> Result<PgPool, ApiError> {
         self.console_write_db
             .clone()
@@ -933,7 +943,7 @@ async fn execute_session(
                     == admitted.bot.principal_id
             });
         if !uses_bot_fallback
-            && let Some(pool) = state.console_db_optional()
+            && let Some(pool) = state.console_write_db_optional()
             && link_slack_actor(&pool, &thread_key, &claim).await
             && let Some(Value::Object(fields)) = metadata.as_mut()
         {
@@ -944,7 +954,7 @@ async fn execute_session(
         }
     }
     if let Some((subject, email)) = verified_linear_claim(&caller, &thread_key, metadata.as_ref())
-        && let Some(pool) = state.console_db_optional()
+        && let Some(pool) = state.console_write_db_optional()
         && let Some((foreign_id, refresh)) =
             link_linear_actor(&pool, &thread_key, subject, email).await
         && let Some(Value::Object(fields)) = metadata.as_mut()
@@ -1052,11 +1062,20 @@ async fn link_linear_actor(
                 resolved.outcome,
                 LinkOutcome::Linked | LinkOutcome::AlreadyLinked { repaired: true }
             );
-            if resolved.outcome == LinkOutcome::Conflict {
-                tracing::warn!(
-                    thread_key = %thread_key,
-                    "Linear actor conflicts with an existing Console identity"
-                );
+            match resolved.outcome {
+                LinkOutcome::Conflict => {
+                    tracing::warn!(
+                        thread_key = %thread_key,
+                        "Linear actor conflicts with an existing Console identity"
+                    );
+                }
+                LinkOutcome::Unmatched => {
+                    tracing::info!(
+                        thread_key = %thread_key,
+                        "Linear actor did not match a verified Console user; proceeding with ticket principal"
+                    );
+                }
+                LinkOutcome::Linked | LinkOutcome::AlreadyLinked { .. } => {}
             }
             resolved
                 .principal

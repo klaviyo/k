@@ -16,6 +16,7 @@ export type ActiveSlackBotConfig = {
 }
 
 type ManagedBot = {
+  botUserId: string
   fingerprint: string
   instance: SlackbotV2
 }
@@ -31,6 +32,7 @@ export type BotRegistry = {
   start(): void
   stop(): void
   get(slug: string): SlackbotV2 | undefined
+  knownBotUserIds(): ReadonlySet<string>
   handleWebhook(slug: string, request: Request): Promise<Response>
   drain(timeoutMs: number): Promise<number>
 }
@@ -121,7 +123,7 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           state: undefined,
           stateKeyPrefix: prefix
         })
-        bots.set(slug, { fingerprint, instance })
+        bots.set(slug, { botUserId: bot.bot_user_id, fingerprint, instance })
         if (existing) {
           void existing.instance.drain(5_000)
         }
@@ -182,6 +184,13 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
     return bots.get(slug.trim().toLowerCase())?.instance
   }
 
+  function knownBotUserIds(): ReadonlySet<string> {
+    const ids = new Set<string>()
+    if (baseOptions.botUserId) ids.add(baseOptions.botUserId)
+    for (const bot of bots.values()) ids.add(bot.botUserId)
+    return ids
+  }
+
   async function handleWebhook(slug: string, request: Request): Promise<Response> {
     const normalized = slug.trim().toLowerCase()
     let bot = bots.get(normalized)?.instance
@@ -213,5 +222,5 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
     return results.reduce((sum, n) => sum + n, 0)
   }
 
-  return { refresh, start, stop, get, handleWebhook, drain }
+  return { refresh, start, stop, get, knownBotUserIds, handleWebhook, drain }
 }

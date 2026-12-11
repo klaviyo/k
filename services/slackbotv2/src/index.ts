@@ -713,20 +713,6 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         outcome = 'ignored'
         return new globalThis.Response('ok', { status: 200 })
       }
-      if (options.watchSignals === true) {
-        try {
-          await relaySlackWatchSignals(rawBody, options)
-        } catch (error) {
-          if (!(error instanceof WatchSignalRelayError)) throw error
-          outcome = 'error'
-          logger.warn('slackbotv2_watch_signal_relay_failed', {
-            ...webhookFields,
-            status: error.status,
-            error: error.message
-          })
-          return new globalThis.Response('Watch signal could not be recorded. Please retry.', { status: error.status })
-        }
-      }
       const interaction = parseSlackWebhookPayload(rawBody)
       const workflowAction = interaction?.type === 'block_actions'
         && Array.isArray(interaction.actions)
@@ -788,6 +774,15 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
           outcome = 'error'
           return new globalThis.Response('Workflow action could not be recorded. Please retry.', { status: 503 })
         }
+      }
+      if (response.ok && options.watchSignals === true) {
+        keepAlive(relaySlackWatchSignals(rawBody, { ...options, logger }).catch(error => {
+          logger.warn('slackbotv2_watch_signal_relay_failed', {
+            ...webhookFields,
+            status: error instanceof WatchSignalRelayError ? error.status : undefined,
+            error: errorMessage(error)
+          })
+        }))
       }
       const lateFileTask = response.ok ? lateSlackFiles.repairFromWebhook(rawBody) : null
       if (lateFileTask) keepAlive(lateFileTask)

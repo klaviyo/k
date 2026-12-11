@@ -398,6 +398,9 @@ Use the app page to install the bot, copy the Bot User OAuth Token for
    [Slack app migration](/quickstart) and set `slackbotv2.agentViewEnabled` to
    `true`. The toggle defaults to `false`. Subscribe to `agent_session_stopped`
    to show Slack's Stop button, which interrupts the running execution.
+   For parent-message reaction watches, subscribe to `reaction_added` and add
+   the `reactions:read` bot scope. Enable `slackbotv2.watchSignals` after all
+   api-rs instances support watch signals.
 8. Enable Interactivity and set its Request URL to the same
    `https://<your-host>/api/webhooks/slack` URL. Block Kit actions are emitted
    to the workflow engine as `slack.block_action.<action_id>` events.

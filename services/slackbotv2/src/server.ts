@@ -2,6 +2,7 @@ import pg from 'pg'
 import { createSlackbotV2, type SlackbotV2Options } from './index'
 import { createBotRegistry } from './bot-registry'
 import { createWatchDispatchPoller } from './watch-dispatches'
+import { createWatchEventDeduper } from './watch-signals'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -60,7 +61,8 @@ const options: SlackbotV2Options = {
   apiUrl,
   agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
   apiKey: optionalEnv('SLACKBOT_API_KEY'),
-  watchSignals: booleanEnv('SLACKBOTV2_WATCH_SIGNALS', true),
+  watchSignals: booleanEnv('SLACKBOTV2_WATCH_SIGNALS', false),
+  watchEventDeduper: createWatchEventDeduper(),
   assistantStatus: optionalEnv('SLACKBOTV2_ASSISTANT_STATUS'),
   activitySummaryStatusEnabled: booleanEnv('SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED', false),
   autoJoinCreatedChannels: booleanEnv('SLACKBOTV2_AUTO_JOIN_CREATED_CHANNELS', false),
@@ -135,9 +137,10 @@ if (options.postgresUrl && !options.postgresPool) {
   options.postgresPool = sharedPool
 }
 
+const botRegistry = createBotRegistry({ baseOptions: options })
+options.ignoredWatchBotUserIds = botRegistry.knownBotUserIds
 const defaultBot = createSlackbotV2(options)
 const { app, drain } = defaultBot
-const botRegistry = createBotRegistry({ baseOptions: options })
 botRegistry.start()
 const watchDispatches =
   options.postgresPool && booleanEnv('SLACKBOTV2_WATCH_DISPATCHES_ENABLED', true)

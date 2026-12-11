@@ -1,0 +1,22 @@
+crates/centaur-api-server/src/console/areas/oauth/flow.rs
+  ai_agent 1118-1121
+  s_2e031cc7210c90::t_5af8d9285054d0 1125
+  s_2e031cc7210c90::t_602420b292c96f 346-348
+  s_2e031cc7210c90::t_e4d368cb89dd0b 1104-1117,1122-1124,1126-1176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.7",
+  "base_commit_sha": "6aeced2b6db87e3cedfd3ac05551bef2e5922b15",
+  "prompts": {},
+  "sessions": {
+    "s_2e031cc7210c90": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c8039abf-3a98-46e6-b772-e32258f1b880",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Cody Patnaude <cody.patnaude@klaviyo.com>"
+    }
+  }
+}

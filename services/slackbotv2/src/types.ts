@@ -8,6 +8,7 @@ import type { ChannelDefaults } from './channel-defaults'
 import type { ProactivityRule, ProactivityRules } from './proactivity-rules'
 import type { HarnessOverrides } from './overrides'
 import type { SlackDisplayTextSource } from './slack-display-text'
+import type { WatchEventDeduper } from './watch-signals'
 
 export type JsonPrimitive = string | number | boolean | null
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[]
@@ -145,6 +146,9 @@ export type SlackbotV2Options = {
   allowedExternalTeamIds?: readonly string[]
   apiKey?: string
   apiUrl: string
+  watchSignals?: boolean
+  ignoredWatchBotUserIds?: () => ReadonlySet<string>
+  watchEventDeduper?: WatchEventDeduper
   /** Enable Slack's Agent messaging experience. Must match the app manifest. */
   agentViewEnabled?: boolean
   assistantStatus?: string

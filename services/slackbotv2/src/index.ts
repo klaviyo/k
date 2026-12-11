@@ -111,6 +111,7 @@ import {
   slackStreamRecipientUserId
 } from './slack-events'
 import { isSlackStopCommand } from './stop-command'
+import { relaySlackWatchSignals, WatchSignalRelayError } from './watch-signals'
 import {
   createSteeringReactionController,
   type SteeringReactionAck,
@@ -773,6 +774,15 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
           outcome = 'error'
           return new globalThis.Response('Workflow action could not be recorded. Please retry.', { status: 503 })
         }
+      }
+      if (response.ok && options.watchSignals === true) {
+        keepAlive(relaySlackWatchSignals(rawBody, { ...options, logger }).catch(error => {
+          logger.warn('slackbotv2_watch_signal_relay_failed', {
+            ...webhookFields,
+            status: error instanceof WatchSignalRelayError ? error.status : undefined,
+            error: errorMessage(error)
+          })
+        }))
       }
       const lateFileTask = response.ok ? lateSlackFiles.repairFromWebhook(rawBody) : null
       if (lateFileTask) keepAlive(lateFileTask)

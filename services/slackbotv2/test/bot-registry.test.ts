@@ -79,6 +79,7 @@ describe('createBotRegistry', () => {
     expect(created[0]?.defaultHarnessType).toBe('nanocode')
     expect(created[0]?.enabledHarnesses).toEqual(['nanocode'])
     expect(created[0]?.stateKeyPrefix).toBe('slackbotv2:bot:ea')
+    expect(registry.knownBotUserIds()).toEqual(new Set(['UDEFAULT', 'UEABOT']))
 
     // Unchanged refresh does not recreate the bot
     await registry.refresh()
@@ -87,6 +88,7 @@ describe('createBotRegistry', () => {
     // Removing the bot makes subsequent webhooks 404
     activeBots = []
     await registry.refresh()
+    expect(registry.knownBotUserIds()).toEqual(new Set(['UDEFAULT']))
     const missing = await registry.handleWebhook(
       'ea',
       new Request('http://localhost/api/webhooks/slack/bots/ea', { method: 'POST' })

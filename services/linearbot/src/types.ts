@@ -1,5 +1,4 @@
 import type { ReasoningEffortPolicy } from "./reasoning-effort";
-import type { IssueIdentifierResolver } from "./watch-signals";
 import type {
   LinearAppTokenSource,
   LinearClientCredentials,
@@ -157,7 +156,6 @@ export type LinearbotOptions = {
   stateKeyPrefix?: string;
   userName?: string;
   watchSignals?: boolean;
-  watchResolveIssueIdentifier?: IssueIdentifierResolver;
 };
 
 export type Linearbot = {

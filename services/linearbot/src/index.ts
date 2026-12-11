@@ -100,11 +100,7 @@ import {
   stringValue,
   traceLog,
 } from "./utils";
-import {
-  createIssueIdentifierCache,
-  relayLinearWatchSignals,
-  resolveLinearIssueIdentifier,
-} from "./watch-signals";
+import { relayLinearWatchSignals } from "./watch-signals";
 
 export type {
   Linearbot,
@@ -187,15 +183,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     installLinearTokenRefresh(adapter.linearClient.client, tokenSource, logger);
   }
   const adapter = linear as unknown as LinearSessionCapableAdapter;
-  const issueIdentifiers =
-    options.watchSignals === true
-      ? createIssueIdentifierCache(
-          options.watchResolveIssueIdentifier ??
-            ((issueId) =>
-              resolveLinearIssueIdentifier(adapter.linearClient, issueId)),
-          logger,
-        )
-      : undefined;
+  const watchSignalsEnabled = options.watchSignals === true;
   const state = options.state ?? createDefaultState(options, logger);
   const sessionTurns = new SessionTurns(state, logger);
   const chat = new Chat<{ linear: typeof linear }, LinearbotThreadState>({
@@ -310,7 +298,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     if (!response.ok) return response;
 
     let botUserId: string | undefined;
-    if (awaitHandoff || issueIdentifiers) {
+    if (awaitHandoff || watchSignalsEnabled) {
       try {
         botUserId = adapter.botUserId;
       } catch {
@@ -379,14 +367,13 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         status: 503,
       });
     }
-    if (issueIdentifiers) {
+    if (watchSignalsEnabled) {
       waitUntil(
         c,
         relayLinearWatchSignals(rawBody, {
           apiUrl: options.apiUrl,
           apiKey: options.apiKey,
           botUserId,
-          issueIdentifiers,
           fetch: options.fetch,
           logger,
           originThreadKey,

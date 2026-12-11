@@ -2790,11 +2790,24 @@ where
     .await?;
 
     let mut lines = HostStdoutLines::spawn(stdout);
+    let mut ignored_lines = 0usize;
+    let mut last_ignored_line = String::new();
     while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: Value = serde_json::from_str(&line)?;
+        let message = match parse_host_line(&line) {
+            HostLine::Blank => continue,
+            HostLine::Ignored => {
+                ignored_lines += 1;
+                last_ignored_line = line.chars().take(HOST_IGNORED_LINE_LOG_CHARS).collect();
+                warn!(
+                    line = %last_ignored_line,
+                    task_id = ctx.task_id(),
+                    run_id = ctx.run_id(),
+                    "ignored a non-protocol line on the Python workflow host's stdout"
+                );
+                continue;
+            }
+            HostLine::Message(message) => message,
+        };
         match message.get("type").and_then(Value::as_str) {
             Some("workflow.result") => {
                 return Ok(message.get("result").cloned().unwrap_or(Value::Null));
@@ -2844,9 +2857,43 @@ where
     }
 
     let stderr = stderr_task.await.unwrap_or_default();
+    let ignored = if ignored_lines == 0 {
+        String::new()
+    } else {
+        format!(
+            "; ignored {ignored_lines} non-protocol stdout line(s), last: {last_ignored_line}"
+        )
+    };
     Err(WorkflowRuntimeError::Internal(format!(
-        "Python workflow host exited before workflow.result: stderr={stderr}"
+        "Python workflow host exited before workflow.result: stderr={stderr}{ignored}"
     )))
+}
+
+/// How much of an ignored stdout line is logged.
+const HOST_IGNORED_LINE_LOG_CHARS: usize = 200;
+
+/// One line of the Python workflow host's stdout.
+#[derive(Debug, PartialEq)]
+enum HostLine {
+    /// A protocol message: a JSON object with a string `type`.
+    Message(Value),
+    /// Anything else. A sandbox can put startup notices and tool output on the
+    /// stream the host writes its protocol to, so such a line is logged and
+    /// skipped rather than failing the run, as the session reader does.
+    Ignored,
+    Blank,
+}
+
+fn parse_host_line(line: &str) -> HostLine {
+    if line.trim().is_empty() {
+        return HostLine::Blank;
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(message) if message.get("type").and_then(Value::as_str).is_some() => {
+            HostLine::Message(message)
+        }
+        _ => HostLine::Ignored,
+    }
 }
 
 async fn python_workflow_host_structured_error(
@@ -4352,6 +4399,37 @@ pub enum WorkflowRuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_lines_that_are_not_protocol_messages_are_ignored() {
+        // A protocol message is a JSON object with a string type.
+        let result = r#"{"type":"workflow.result","result":{"ok":true}}"#;
+        assert_eq!(
+            parse_host_line(result),
+            HostLine::Message(json!({ "type": "workflow.result", "result": { "ok": true } }))
+        );
+        // An unknown type is still a message, so the protocol loop rejects it.
+        assert!(matches!(
+            parse_host_line(r#"{"type":"mystery"}"#),
+            HostLine::Message(_)
+        ));
+        assert_eq!(parse_host_line(""), HostLine::Blank);
+        assert_eq!(parse_host_line("   "), HostLine::Blank);
+        // A startup notice, tool output, and JSON that is not a typed object
+        // are skipped rather than failing the run.
+        for line in [
+            "installed 74 Centaur tool CLI shims into /home/agent/.local/bin",
+            "{not json",
+            "74",
+            "\"a string\"",
+            "[1, 2]",
+            "{}",
+            r#"{"type":7}"#,
+            r#"{"message":"no type"}"#,
+        ] {
+            assert_eq!(parse_host_line(line), HostLine::Ignored, "{line}");
+        }
+    }
     use chrono::TimeZone;
 
     #[test]

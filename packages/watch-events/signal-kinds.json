@@ -7,6 +7,16 @@
     "github.comment",
     "github.pr_closed"
   ],
+  "linear": [
+    "linear.comment",
+    "linear.status_changed",
+    "linear.assignee_changed",
+    "linear.issue_updated",
+    "linear.issue_closed"
+  ],
+  "slack": [
+    "slack.message"
+  ],
   "watch": [
     "watch.fallback"
   ]

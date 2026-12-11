@@ -384,10 +384,15 @@ export async function channel_history(
  * `https://…/archives/C123/p1700000000123456`, channel is C123 and ts 1700000000.123456.
  */
 export async function thread_replies(
-  args: { channel: string; ts: string; limit?: number; cursor?: string },
+  args: { channel: string; ts: string; limit?: number; cursor?: string; oldest?: string; inclusive?: boolean },
   ctx: Ctx,
 ): Promise<{ messages: Message[]; has_more: boolean; next_cursor: string | null }> {
-  const params: Params = { limit: args.limit, cursor: args.cursor };
+  const params: Params = {
+    limit: args.limit,
+    cursor: args.cursor,
+    oldest: args.oldest,
+    inclusive: args.inclusive,
+  };
   const body = access(ctx) === "centaur"
     ? await centaur(ctx, `/api/slack/channels/${seg(args.channel)}/threads/${seg(args.ts)}/replies`, params)
     : await slackGet(ctx, "conversations.replies", { ...params, channel: args.channel, ts: args.ts });

@@ -373,6 +373,13 @@ impl AuthenticatedCaller {
         self.class
     }
 
+    pub(crate) fn watch_signal_namespace(&self) -> Option<&'static str> {
+        INGRESS_SPECS
+            .iter()
+            .find(|spec| spec.identity == self.identity())
+            .and_then(|spec| spec.watch_signal_namespace)
+    }
+
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
@@ -427,7 +434,7 @@ impl ApiAuthConfig {
             if spec.workflow_events {
                 capabilities.push(Capability::WorkflowsEvents);
             }
-            if spec.watch_signals {
+            if spec.watch_signal_namespace.is_some() {
                 capabilities.push(Capability::WatchSignals);
             }
             if spec.identity == "slackbot" {
@@ -667,14 +674,14 @@ const INGRESS_SPECS: &[IngressSpec] = &[
         identity: "slackbot",
         platform_prefixes: &["slack:"],
         workflow_events: true,
-        watch_signals: true,
+        watch_signal_namespace: Some("slack"),
     },
     IngressSpec {
         env_var: "DISCORDBOT_API_KEY",
         identity: "discordbot",
         platform_prefixes: &["discord:"],
         workflow_events: false,
-        watch_signals: false,
+        watch_signal_namespace: None,
     },
     IngressSpec {
         env_var: "GITHUBBOT_API_KEY",
@@ -686,21 +693,21 @@ const INGRESS_SPECS: &[IngressSpec] = &[
             "github-review:",
         ],
         workflow_events: true,
-        watch_signals: true,
+        watch_signal_namespace: Some("github"),
     },
     IngressSpec {
         env_var: "LINEARBOT_API_KEY",
         identity: "linearbot",
         platform_prefixes: &["linear:"],
         workflow_events: false,
-        watch_signals: true,
+        watch_signal_namespace: Some("linear"),
     },
     IngressSpec {
         env_var: "TEAMSBOT_API_KEY",
         identity: "teamsbot",
         platform_prefixes: &["teams:"],
         workflow_events: false,
-        watch_signals: false,
+        watch_signal_namespace: None,
     },
 ];
 
@@ -710,7 +717,7 @@ struct IngressSpec {
     /// Every session thread-key prefix this ingress mints.
     platform_prefixes: &'static [&'static str],
     workflow_events: bool,
-    watch_signals: bool,
+    watch_signal_namespace: Option<&'static str>,
 }
 
 fn static_caller(

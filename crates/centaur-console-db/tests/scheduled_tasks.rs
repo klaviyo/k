@@ -1091,3 +1091,61 @@ async fn a_one_time_run_starts_once_and_leaves_a_manual_task() {
     assert!(cancelled.run_at.is_none());
     assert!(cancelled.next_run_at.is_none());
 }
+
+#[tokio::test]
+async fn one_pass_starts_every_due_task_and_tries_each_once() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    // More than two batches of due tasks.
+    let due = 250;
+    for _ in 0..due {
+        fixture
+            .task(
+                Owner::Author,
+                &channel,
+                Some("0 9 * * *"),
+                Some("2026-08-19T09:00:00Z"),
+            )
+            .await;
+    }
+    let now = at("2026-08-19T09:00:30Z");
+
+    // A start that keeps failing transiently is tried once per task, not in a
+    // loop, and every task stays due.
+    let failing = Starter::with(Err(StartError {
+        message: "workflow database unavailable".to_owned(),
+        retryable: true,
+    }));
+    let deferred = scheduled_tasks::run_due(&fixture.pool, now, failing.start())
+        .await
+        .unwrap();
+    assert_eq!(deferred.len(), due);
+    assert!(
+        deferred
+            .iter()
+            .all(|outcome| matches!(outcome, Outcome::Deferred { .. }))
+    );
+    assert_eq!(failing.requests().len(), due);
+
+    // One pass then starts all of them, and the next finds nothing due.
+    let starter = Starter::ok();
+    let started = scheduled_tasks::run_due(&fixture.pool, now, starter.start())
+        .await
+        .unwrap();
+    assert_eq!(started.len(), due);
+    assert!(
+        started
+            .iter()
+            .all(|outcome| matches!(outcome, Outcome::Started { .. }))
+    );
+    let again = scheduled_tasks::run_due(&fixture.pool, now, starter.start())
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    assert_eq!(starter.requests().len(), due);
+}

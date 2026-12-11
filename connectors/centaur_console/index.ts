@@ -431,8 +431,8 @@ export async function scheduled_task(
  * task; otherwise pass five cron fields, interpreted in `timezone` (an IANA name such as
  * `America/New_York`; Pacific Time when omitted). Runs must be at least an hour apart, and an owner
  * can hold at most 10 tasks with a schedule. Omit `delivery_channel` to deliver to the caller's DM,
- * or to the current channel in a Slack channel thread. `enabled` defaults to true; pass `false` to
- * create the task paused, read its `upcoming_runs`, and enable it once the user confirms. For a
+ * or to the current channel in a Slack channel thread. `enabled` defaults to true, so a valid
+ * task starts right away; its `upcoming_runs` lists the next runs to report to the user. For a
  * one-off ("remind me in 10 minutes"), omit `cron_expression` and pass `run_at`, an ISO 8601 time
  * with an offset at most 7 days ahead: the task runs once at that time and is manual afterwards. Pass `owner: "me"` in a Slack channel thread to create the task for the person
  * who sent the current message instead of the channel: it runs with their permissions and always

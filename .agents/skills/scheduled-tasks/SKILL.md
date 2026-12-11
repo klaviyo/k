@@ -36,17 +36,11 @@ Omit `harness`, `model`, and `reasoning` unless the user names them; each run th
 
 ## One-off reminders
 
-For something that should happen once ("remind me in 10 minutes", "check the build at 3pm"), create a task with no `cron_expression` and a `run_at`: an ISO 8601 time with an offset, such as `2026-01-05T15:00:00-05:00`, at most 7 days ahead. Work the time out from the current time and the user's timezone. The task runs once at that time and is a manual task afterwards; delete it then if the user will not want it again. A reminder needs no confirmation step: create it enabled and tell the user when it will run. To cancel one before it runs, pass `run_at: ""` to `update_scheduled_task` or delete the task. A task cannot have both a schedule and a `run_at`.
+For something that should happen once ("remind me in 10 minutes", "check the build at 3pm"), create a task with no `cron_expression` and a `run_at`: an ISO 8601 time with an offset, such as `2026-01-05T15:00:00-05:00`, at most 7 days ahead. Work the time out from the current time and the user's timezone. The task runs once at that time and is a manual task afterwards; delete it then if the user will not want it again. Create it enabled and tell the user when it will run. To cancel one before it runs, pass `run_at: ""` to `update_scheduled_task` or delete the task. A task cannot have both a schedule and a `run_at`.
 
-## Confirm before a schedule starts
+## Show when it will run
 
-A task with a schedule starts in two steps, so the user sees when it will run before it does:
-
-1. Create it with `enabled: false`. The result's `upcoming_runs` lists its next runs in UTC even while it is disabled.
-2. Tell the user the schedule, the destination and the next runs in their timezone, and ask them to confirm.
-3. When they confirm, call `update_scheduled_task({ task_id, enabled: true })`. If they decline, delete the task.
-
-Skip the confirmation only when the user's message already states the exact schedule and says to start it without asking. A manual task has no schedule to confirm; create it enabled.
+A valid task starts right away: create it enabled, without asking the user to confirm first. The result's `upcoming_runs` lists the schedule's next runs in UTC (also for a disabled task). After creating or rescheduling a task, tell the user those runs in their timezone so they can see when it will fire and correct it if it is not what they meant.
 - Encode recurrence only in the cron expression. Strip cadence phrases like "Each Monday" from the prompt, but keep time windows that affect the work, such as "messages from the past week".
 - Write the prompt so it stands alone: the task runs in a fresh session without this conversation's context.
 

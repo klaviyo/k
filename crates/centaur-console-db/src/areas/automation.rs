@@ -476,8 +476,8 @@ pub struct SandboxTaskPayload {
     pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
-    /// The schedule's next few runs, whether or not the task is enabled, so a
-    /// disabled task can be reviewed before it is turned on.
+    /// The schedule's next few runs, whether or not the task is enabled, so
+    /// the user can be shown when it will run.
     pub upcoming_runs: Vec<String>,
     /// The one-time run of a task without a schedule.
     #[serde(with = "crate::timestamp::primitive_option")]

@@ -98,7 +98,7 @@ const options: LinearbotOptions = {
   postgresUrl,
   stateKeyPrefix: optionalEnv("LINEARBOT_STATE_KEY_PREFIX"),
   userName: stringEnv("LINEARBOT_USER_NAME", "centaur"),
-  watchSignals: boolEnv("LINEARBOT_WATCH_SIGNALS", false),
+  watchSignals: boolEnv("LINEARBOT_WATCH_SIGNALS", true),
   logger: consoleLogger,
 };
 

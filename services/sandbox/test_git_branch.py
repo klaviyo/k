@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -307,6 +309,48 @@ class GitBranchTest(unittest.TestCase):
         parent = self.home / "branches" / "acme"
         self.assertFalse((parent / "centaur").exists())
         self.assertEqual(list(parent.glob(".git-branch.*")), [])
+
+    def test_branch_prefix_defaults_to_centaur_and_honors_env_override(self) -> None:
+        cases = [
+            ("unset", {}, "centaur"),
+            ("empty", {"CENTAUR_GIT_BRANCH_PREFIX": ""}, "centaur"),
+            ("custom", {"CENTAUR_GIT_BRANCH_PREFIX": "k"}, "k"),
+            ("trailing_slash", {"CENTAUR_GIT_BRANCH_PREFIX": "k/"}, "k"),
+            ("nested", {"CENTAUR_GIT_BRANCH_PREFIX": "team/k/"}, "team/k"),
+        ]
+
+        dest = self.home / "branches" / "acme" / "centaur"
+        for label, extra_env, expected_prefix in cases:
+            with self.subTest(label=label):
+                if dest.exists():
+                    shutil.rmtree(dest)
+                env = {"GITHUB_TOKEN": "", **extra_env}
+                destination = self._run_git_branch(env)
+                branch = self._git("-C", str(destination), "branch", "--show-current").stdout.strip()
+                self.assertRegex(
+                    branch,
+                    rf"^{re.escape(expected_prefix)}/fix-attribution-\d+$",
+                )
+
+    def test_rejects_invalid_branch_prefix(self) -> None:
+        for bad_prefix in ["/", "/k", "-k", "bad prefix", "a..b", "a//b"]:
+            with self.subTest(bad_prefix=bad_prefix):
+                result = subprocess.run(
+                    [str(GIT_BRANCH), "acme/centaur", "fix-attribution"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                        "HOME": str(self.home),
+                        "GITHUB_TOKEN": "",
+                        "CENTAUR_GIT_BRANCH_PREFIX": bad_prefix,
+                    },
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CENTAUR_GIT_BRANCH_PREFIX", result.stderr)
+                self.assertFalse((self.home / "branches" / "acme" / "centaur").exists())
 
 
 class CommitMessageHookTest(unittest.TestCase):

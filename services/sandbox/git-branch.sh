@@ -70,6 +70,13 @@ if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$ ]]; then
     exit 1
 fi
 
+BRANCH_PREFIX="${CENTAUR_GIT_BRANCH_PREFIX:-centaur}"
+BRANCH_PREFIX="${BRANCH_PREFIX%/}"
+if [ -z "$BRANCH_PREFIX" ] || [[ "$BRANCH_PREFIX" == /* ]] || ! git check-ref-format --branch "$BRANCH_PREFIX/$SLUG-0" >/dev/null 2>&1; then
+    echo "Error: CENTAUR_GIT_BRANCH_PREFIX must be a valid Git branch prefix." >&2
+    exit 1
+fi
+
 if [ -d "$DEST/.git" ]; then
     echo "$DEST already exists — reusing" >&2
     # Refresh remote refs without moving the user's branch or working files.
@@ -110,7 +117,7 @@ fi
 git -C "$CLONE_DIR" fetch --quiet --no-tags origin
 git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
 
-BRANCH="centaur/$SLUG-$(date +%s)"
+BRANCH="$BRANCH_PREFIX/$SLUG-$(date +%s)"
 git -C "$CLONE_DIR" checkout -q -b "$BRANCH" refs/remotes/origin/HEAD
 mv "$CLONE_DIR" "$DEST"
 

@@ -394,6 +394,8 @@ async fn exchange_code(
             value
                 .get("error")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|error| !error.is_empty())
                 .map(str::to_owned)
         });
         return Err(ExchangeError {
@@ -410,8 +412,14 @@ async fn exchange_code(
         code: None,
     })?;
     let object = parsed.as_object().cloned().unwrap_or_default();
+    let body_error = object
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+        .map(str::to_owned);
     if object.get("ok") == Some(&Value::Bool(false))
-        && let Some(error) = object.get("error").and_then(Value::as_str)
+        && let Some(error) = body_error.as_deref()
     {
         return Err(ExchangeError {
             stage: "oauth",
@@ -429,15 +437,27 @@ async fn exchange_code(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_else(|| object.clone());
-    let access_token = token_payload
+    let access_token = match token_payload
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .ok_or(ExchangeError {
-            stage: "parse",
-            code: None,
-        })?
-        .to_owned();
+    {
+        Some(token) => token.to_owned(),
+        None => {
+            // GitHub's token endpoint answers HTTP 200 with `{"error": ...}`
+            // and no `ok` field when a code exchange fails.
+            if let Some(error) = body_error {
+                return Err(ExchangeError {
+                    stage: "oauth",
+                    code: Some(error),
+                });
+            }
+            return Err(ExchangeError {
+                stage: "parse",
+                code: None,
+            });
+        }
+    };
     let refresh_token = token_payload
         .get("refresh_token")
         .and_then(Value::as_str)
@@ -857,6 +877,13 @@ async fn callback_inner(
     )
     .await
     .map_err(|error| {
+        tracing::warn!(
+            app = %app.slug,
+            provider = %app.provider,
+            stage = error.stage,
+            code = error.code.as_deref(),
+            "OAuth code exchange failed"
+        );
         result_page(
             Some(&app),
             "error",
@@ -1309,6 +1336,102 @@ mod tests {
 
         assert_eq!(result.access_token, "token");
         server.await.unwrap();
+    }
+
+    async fn exchange_against_json_200(
+        body: &'static str,
+    ) -> Result<CodeExchangeResult, ExchangeError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 8192];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let mut provider_config = Map::new();
+        provider_config.insert(
+            "token_endpoint".to_owned(),
+            json!(format!("http://{address}/token")),
+        );
+        let now = centaur_console_db::timestamp::now();
+        let app = DbOauthApp {
+            id: 1,
+            slug: "example".to_owned(),
+            description: None,
+            labels: Map::new(),
+            provider: "custom".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: None,
+            allowed_scopes: Vec::new(),
+            provider_config,
+            enabled: true,
+            always_available: false,
+            shared: false,
+            owner_only: true,
+            created_by_id: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let provider = Provider::from_app(&app).unwrap();
+
+        let result = exchange_code(
+            &provider,
+            &app,
+            "code",
+            "",
+            "https://console.example.test/oauth/example/callback",
+            Some("secret"),
+        )
+        .await;
+        server.await.unwrap();
+        result
+    }
+
+    /// GitHub's token endpoint returns HTTP 200 with `{"error": ...}` and no
+    /// `ok` field on failures, so `exchange_code` must surface the OAuth error
+    /// code rather than falling through to a generic `parse` error.
+    #[tokio::test]
+    async fn code_exchange_surfaces_http_200_oauth_error_without_ok_field() {
+        let error = exchange_against_json_200(
+            r#"{"error":"bad_verification_code","error_description":"The code passed is incorrect or expired.","error_uri":"https://docs.github.com/apps/managing-oauth-apps/troubleshooting-oauth-app-access-token-request-errors/#bad-verification-code"}"#,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.stage, "oauth");
+        assert_eq!(error.code.as_deref(), Some("bad_verification_code"));
+        assert_eq!(error.reason(), "bad_verification_code");
+    }
+
+    #[tokio::test]
+    async fn code_exchange_surfaces_slack_ok_false_error() {
+        let error = exchange_against_json_200(r#"{"ok":false,"error":"invalid_code"}"#)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.stage, "oauth");
+        assert_eq!(error.code.as_deref(), Some("invalid_code"));
+        assert_eq!(error.reason(), "invalid_code");
+    }
+
+    #[tokio::test]
+    async fn code_exchange_ignores_blank_error_on_http_200_missing_token() {
+        let error = exchange_against_json_200(r#"{"error":"   "}"#)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.stage, "parse");
+        assert_eq!(error.code, None);
+        assert_eq!(error.reason(), "parse");
     }
 
     #[test]

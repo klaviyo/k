@@ -1,9 +1,12 @@
-import type {
-  GithubWatchSignalKind,
-  InboundWatchSignal,
+import {
+  postWatchSignals,
+  WatchSignalRelayError,
+  type GithubWatchSignalKind,
+  type InboundWatchSignal,
 } from "@centaur/watch-events";
 import type { GithubbotFetch } from "./types";
 
+export { WatchSignalRelayError };
 export type { GithubWatchSignalKind };
 export type WatchSignalPayload = InboundWatchSignal<GithubWatchSignalKind>;
 
@@ -18,16 +21,6 @@ export type WatchRelayConfig = {
   timeoutMs?: number;
 };
 
-export class WatchSignalRelayError extends Error {
-  readonly status: number;
-
-  constructor(message: string, status = 502) {
-    super(message);
-    this.name = "WatchSignalRelayError";
-    this.status = status;
-  }
-}
-
 export const WATCH_SIGNAL_EVENTS = new Set([
   "pull_request",
   "pull_request_review",
@@ -38,7 +31,6 @@ export const WATCH_SIGNAL_EVENTS = new Set([
   "status",
 ]);
 
-const DEFAULT_RELAY_TIMEOUT_MS = 2_000;
 const CI_DEBOUNCE_SECONDS = 30;
 const HUMAN_DEBOUNCE_SECONDS = 5;
 const FAILURE_CONCLUSIONS = new Set([
@@ -338,41 +330,12 @@ export async function relayWatchSignals(
   });
   if (signals.length === 0) return 0;
 
-  const fetchFn = config.fetch ?? fetch;
-  const baseUrl = config.apiUrl.endsWith("/")
-    ? config.apiUrl
-    : `${config.apiUrl}/`;
-  const url = new URL("api/internal/watch/signals", baseUrl).toString();
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-  };
-  if (config.apiKey) {
-    headers.authorization = `Bearer ${config.apiKey}`;
-  }
-  const timeoutMs = config.timeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS;
-
-  for (const signal of signals) {
-    let response: Response;
-    try {
-      response = await fetchFn(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(signal),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      throw new WatchSignalRelayError(
-        `watch signal relay network error: ${error instanceof Error ? error.message : String(error)}`,
-        502,
-      );
-    }
-    if (!response.ok) {
-      throw new WatchSignalRelayError(
-        `watch signal relay returned HTTP ${response.status}`,
-        response.status === 503 ? 503 : 502,
-      );
-    }
-  }
-
-  return signals.length;
+  return postWatchSignals(signals, {
+    apiUrl: config.apiUrl,
+    apiKey: config.apiKey,
+    fetch: config.fetch,
+    timeoutMs: config.timeoutMs,
+    retries: 0,
+    ignoreClientErrors: false,
+  });
 }

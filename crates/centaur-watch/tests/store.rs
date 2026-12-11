@@ -95,7 +95,7 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
     };
     let watch = store.claim(&input).await.unwrap();
     let reply = json!({
-        "kind": "slack.message", "kinds": ["slack.reaction_added", "slack.message"],
+        "kind": "slack.message", "kinds": ["slack.message"],
         "resource_key": input.resource_key, "cursor": "10.1", "debounce_seconds": 0
     });
     let mut echo = reply.clone();
@@ -118,14 +118,14 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
     let patched = store.patch("test", &watch.id, &patch).await.unwrap();
     input.cursor = patch.cursor;
     let claimed = store.claim(&input).await.unwrap();
-    assert_eq!(claimed.pending_kinds.len(), 2);
+    assert_eq!(claimed.pending_kinds.len(), 1);
     assert_eq!(claimed.pending_kinds, patched.pending_kinds);
     assert_eq!(claimed.not_before, patched.not_before);
 
     let first = dispatch(&store).await;
     assert_eq!(first.since_cursor.as_deref(), Some("9.900000"));
     assert_eq!(first.target_cursor.as_deref(), Some("10.100000"));
-    assert_eq!(first.kinds.len(), 2);
+    assert_eq!(first.kinds.len(), 1);
     assert_eq!(signal(&store, reply.clone()).await, 0);
     store
         .mark_failed_or_retry(
@@ -162,24 +162,36 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
         .unwrap();
     assert_eq!(list[0].cursor, retried.target_cursor);
 
-    input.resource_key = "Linear:Issue:ENG-001".into();
+    let linear_key = "linear:issue:550e8400-e29b-41d4-a716-446655440000";
+    input.resource_key = "Linear:Issue:550E8400-E29B-41D4-A716-446655440000".into();
     input.cursor = Some("2026-12-10T22:00:01Z".into());
     let linear = store.claim(&input).await.unwrap();
     let event = |kind, ts: &str| {
         json!({
-            "kind": kind, "resource_key": "linear:issue:eng-1",
+            "kind": kind, "resource_key": linear_key,
             "cursor": format!("2026-12-10T22:00:{ts}Z"), "debounce_seconds": 0
         })
     };
     assert_eq!(signal(&store, event("linear.issue_closed", "00")).await, 0);
     assert_eq!(signal(&store, event("linear.issue_closed", "01")).await, 1);
     assert_eq!(
-        signal(&store, event("linear.status_changed", "02")).await,
+        signal(
+            &store,
+            json!({
+                "kind": "linear.status_changed",
+                "kinds": ["linear.assignee_changed", "linear.status_changed"],
+                "resource_key": linear_key,
+                "cursor": "2026-12-10T22:00:02Z",
+                "debounce_seconds": 0
+            })
+        )
+        .await,
         1
     );
     assert_eq!(signal(&store, event("linear.issue_closed", "01")).await, 0);
     let reopened = dispatch(&store).await;
     assert!(!reopened.terminal);
+    assert!(reopened.kinds.len() >= 2);
     complete(&store, &reopened).await;
 
     assert_eq!(signal(&store, event("linear.issue_closed", "03")).await, 1);
@@ -198,7 +210,7 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
         .await
         .unwrap();
     let active = store
-        .list_for_principal("test", Some("linear:issue:eng-1"))
+        .list_for_principal("test", Some(linear_key))
         .await
         .unwrap()
         .pop()
@@ -211,7 +223,7 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
     complete(&store, &close).await;
     assert!(
         store
-            .list_for_principal("test", Some("linear:issue:eng-1"))
+            .list_for_principal("test", Some(linear_key))
             .await
             .unwrap()
             .is_empty()

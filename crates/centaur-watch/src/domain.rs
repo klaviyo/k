@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use uuid::Uuid;
 
 /// Default watch lifetime when the caller does not specify `ttl_seconds` (24 hours).
 pub const DEFAULT_TTL_SECS: i64 = 24 * 60 * 60;
@@ -152,16 +153,14 @@ impl LinearSignalKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SlackSignalKind {
     Message,
-    ReactionAdded,
 }
 
 impl SlackSignalKind {
-    pub const ALL: [Self; 2] = [Self::Message, Self::ReactionAdded];
+    pub const ALL: [Self; 1] = [Self::Message];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Message => "slack.message",
-            Self::ReactionAdded => "slack.reaction_added",
         }
     }
 
@@ -175,7 +174,7 @@ impl SlackSignalKind {
 
     pub const fn default_debounce_secs(self) -> i64 {
         match self {
-            Self::Message | Self::ReactionAdded => 5,
+            Self::Message => 5,
         }
     }
 }
@@ -213,7 +212,7 @@ pub enum SignalKind {
 impl SignalKind {
     pub const FALLBACK: Self = Self::Watch(WatchSystemSignalKind::Fallback);
 
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::Github(GithubSignalKind::PrSync),
         Self::Github(GithubSignalKind::CiFailed),
         Self::Github(GithubSignalKind::CiPassed),
@@ -226,7 +225,6 @@ impl SignalKind {
         Self::Linear(LinearSignalKind::IssueUpdated),
         Self::Linear(LinearSignalKind::IssueClosed),
         Self::Slack(SlackSignalKind::Message),
-        Self::Slack(SlackSignalKind::ReactionAdded),
         Self::Watch(WatchSystemSignalKind::Fallback),
     ];
 
@@ -491,7 +489,7 @@ pub struct InboundSignal {
     /// Session thread that already received this event directly.
     #[serde(default)]
     pub origin_thread_key: Option<String>,
-    /// Canonical resource key when known (e.g. `github:pr:org/repo#42`, `slack:thread:C123:1700000000.123456`, `linear:issue:eng-123`).
+    /// Canonical resource key when known (e.g. `github:pr:org/repo#42`, `slack:thread:C123:1700000000.123456`, `linear:issue:550e8400-e29b-41d4-a716-446655440000`).
     #[serde(default)]
     pub resource_key: Option<String>,
     /// Repository slug (`owner/repo`) used alongside `head_sha` when a webhook
@@ -590,7 +588,7 @@ impl ResourceAuthorizer for AllowAllAuthorizer {
 }
 
 /// Validates and canonicalizes a resource key (e.g. `github:pr:org/repo#42`,
-/// `slack:thread:C123:1700000000.123456`, `linear:issue:eng-123`).
+/// `slack:thread:C123:1700000000.123456`, `linear:issue:550e8400-e29b-41d4-a716-446655440000`).
 pub fn normalize_resource_key(raw: &str) -> Result<String, WatchError> {
     let trimmed = raw.trim();
     if trimmed.len() < 3 || trimmed.len() > 256 {
@@ -657,20 +655,17 @@ pub fn normalize_resource_key(raw: &str) -> Result<String, WatchError> {
     }
 
     if provider == "linear" && kind == "issue" {
-        let Some((team_key, issue_num)) = identifier.split_once('-') else {
+        if identifier.len() != 36 {
             return Err(WatchError::InvalidResourceKey(
-                "linear:issue key must match 'linear:issue:<team>-<number>'".into(),
-            ));
-        };
-        if !is_linear_team_key(team_key) {
-            return Err(WatchError::InvalidResourceKey(
-                "linear team key must be alphanumeric starting with a letter".into(),
+                "linear:issue key must match 'linear:issue:<uuid>' (use issue.id from connectors/linear)".into(),
             ));
         }
-        let number = positive_integer(issue_num).ok_or_else(|| {
-            WatchError::InvalidResourceKey("linear issue number must be a positive integer".into())
+        let parsed = Uuid::parse_str(identifier).map_err(|_| {
+            WatchError::InvalidResourceKey(
+                "linear:issue key must match 'linear:issue:<uuid>' (use issue.id from connectors/linear)".into(),
+            )
         })?;
-        return Ok(format!("linear:issue:{team_key}-{number}"));
+        return Ok(format!("linear:issue:{}", parsed.hyphenated()));
     }
 
     Ok(lowered)
@@ -826,14 +821,9 @@ pub fn format_wake_prompt(
         } else {
             " If no further follow-up is needed, release this watch."
         };
-        let reaction_note = if kinds.contains(&SignalKind::Slack(SlackSignalKind::ReactionAdded)) {
-            " Inspect `messages[0].reactions` for the parent message's reactions."
-        } else {
-            ""
-        };
         return format!(
             "[centaur-watch] Signal received for {resource_key} (role: {role}){cursor_suffix}: {kinds_csv}.\n\
-             {inspect_note}{reaction_note} Then take the appropriate next step or update the user concisely.{lifecycle_note}"
+             {inspect_note} Then take the appropriate next step or update the user concisely.{lifecycle_note}"
         );
     }
 
@@ -927,13 +917,4 @@ fn positive_integer(value: &str) -> Option<u64> {
         return None;
     }
     value.parse().ok().filter(|&number| number > 0)
-}
-
-fn is_linear_team_key(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }

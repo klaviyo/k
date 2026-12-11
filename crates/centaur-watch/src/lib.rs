@@ -85,10 +85,7 @@ mod tests {
             SignalKind::parse("slack.message").unwrap(),
             SignalKind::Slack(SlackSignalKind::Message)
         );
-        assert_eq!(
-            SignalKind::parse("SLACK.REACTION_ADDED").unwrap(),
-            SignalKind::Slack(SlackSignalKind::ReactionAdded)
-        );
+        assert!(SignalKind::parse("slack.reaction_added").is_err());
         assert_eq!(
             SignalKind::parse("linear.comment").unwrap(),
             SignalKind::Linear(LinearSignalKind::Comment)
@@ -114,8 +111,8 @@ mod tests {
             "github:pr:org/repo-name#42"
         );
         assert_eq!(
-            normalize_resource_key("linear:issue:ENG-123").unwrap(),
-            "linear:issue:eng-123"
+            normalize_resource_key("Linear:Issue:550E8400-E29B-41D4-A716-446655440000").unwrap(),
+            "linear:issue:550e8400-e29b-41d4-a716-446655440000"
         );
         assert_eq!(
             normalize_resource_key("  Slack:Thread:c01234abc:1700000000.123456 ").unwrap(),
@@ -127,10 +124,6 @@ mod tests {
         );
 
         assert_eq!(
-            normalize_resource_key("linear:issue:ENG-001").unwrap(),
-            "linear:issue:eng-1"
-        );
-        assert_eq!(
             normalize_resource_key("github:pr:org/repo#001").unwrap(),
             "github:pr:org/repo#1"
         );
@@ -138,7 +131,9 @@ mod tests {
             normalize_resource_key("slack:thread:c123:123.456").unwrap(),
             "slack:thread:C123:123.456000"
         );
-        assert!(normalize_resource_key("linear:issue:ENG-+123").is_err());
+        assert!(normalize_resource_key("linear:issue:ENG-123").is_err());
+        assert!(normalize_resource_key("linear:issue:ENG-001").is_err());
+        assert!(normalize_resource_key("linear:issue:550e8400e29b41d4a716446655440000").is_err());
         assert!(normalize_resource_key("github:pr:org/repo#+1").is_err());
         assert!(normalize_resource_key("github:pr:org/repo#0").is_err());
         assert!(normalize_resource_key("github:pr:org/repo#abc").is_err());
@@ -149,12 +144,7 @@ mod tests {
         assert!(normalize_resource_key("slack:thread:X123:1700000000.123456").is_err());
         assert!(normalize_resource_key("slack:thread:C123:notats").is_err());
         assert!(normalize_resource_key("slack:thread:C123:1700000000").is_err());
-        assert!(normalize_resource_key("linear:issue:ENG-0").is_err());
-        assert!(normalize_resource_key("linear:issue:ENG-abc").is_err());
-        assert!(normalize_resource_key("linear:issue:123-45").is_err());
-        assert!(
-            normalize_resource_key("linear:issue:550e8400-e29b-41d4-a716-446655440000").is_err()
-        );
+        assert!(normalize_resource_key("linear:issue:not-a-uuid").is_err());
         assert!(normalize_resource_key("not-a-key").is_err());
     }
 
@@ -200,7 +190,7 @@ mod tests {
         }
 
         let slack = "slack:thread:C123:1700000000.100000";
-        let linear = "linear:issue:eng-1";
+        let linear = "linear:issue:550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
             normalize_cursor_for_resource(slack, "1700000000.123").unwrap(),
             "1700000000.123000"
@@ -290,7 +280,7 @@ mod tests {
         assert_eq!(slack_msg.cursor.as_deref(), Some("1700000000.000200"));
 
         let linear_closed: InboundSignal = serde_json::from_str(
-            r#"{"kind":"linear.issue_closed","resource_key":"linear:issue:ENG-123","cursor":"2026-12-10T22:00:00Z"}"#,
+            r#"{"kind":"linear.issue_closed","resource_key":"linear:issue:550e8400-e29b-41d4-a716-446655440000","cursor":"2026-12-10T22:00:00Z"}"#,
         )
         .unwrap();
         assert!(linear_closed.effective_wake());
@@ -375,7 +365,7 @@ mod tests {
         let slack_prompt = format_wake_prompt(
             "slack:thread:C123:1700000000.000100",
             "default",
-            &[SignalKind::Slack(SlackSignalKind::ReactionAdded)],
+            &[SignalKind::Slack(SlackSignalKind::Message)],
             false,
             Some("1700000000.000500"),
         );
@@ -385,12 +375,11 @@ mod tests {
         assert!(slack_prompt.contains("inclusive: false"));
         assert!(slack_prompt.contains("thread parent"));
         assert!(slack_prompt.contains("ts > 1700000000.000500"));
-        assert!(slack_prompt.contains("messages[0].reactions"));
         assert!(slack_prompt.contains("release this watch"));
         assert!(!slack_prompt.contains("update the watch cursor"));
 
         let linear_prompt = format_wake_prompt(
-            "linear:issue:eng-123",
+            "linear:issue:550e8400-e29b-41d4-a716-446655440000",
             "default",
             &[
                 SignalKind::Linear(LinearSignalKind::Comment),

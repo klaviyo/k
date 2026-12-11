@@ -1111,7 +1111,7 @@ mod tests {
             ),
             (
                 "slack-key",
-                r#"{"kind":"linear.comment","resource_key":"linear:issue:eng-1"}"#,
+                r#"{"kind":"linear.comment","resource_key":"linear:issue:550e8400-e29b-41d4-a716-446655440000"}"#,
                 StatusCode::FORBIDDEN,
             ),
             (
@@ -1121,7 +1121,7 @@ mod tests {
             ),
             (
                 "slack-key",
-                r#"{"kind":"slack.message","resource_key":"linear:issue:eng-1"}"#,
+                r#"{"kind":"slack.message","resource_key":"linear:issue:550e8400-e29b-41d4-a716-446655440000"}"#,
                 StatusCode::FORBIDDEN,
             ),
             (
@@ -1156,7 +1156,9 @@ mod tests {
                         .uri(format!("/api/session/{thread}/watches"))
                         .header(header::AUTHORIZATION, "Bearer admin-key")
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(r#"{"resource_key":"linear:issue:eng-1"}"#))
+                        .body(Body::from(
+                            r#"{"resource_key":"linear:issue:550e8400-e29b-41d4-a716-446655440000"}"#,
+                        ))
                         .unwrap(),
                 )
                 .await

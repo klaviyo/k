@@ -15,8 +15,7 @@
     "linear.issue_closed"
   ],
   "slack": [
-    "slack.message",
-    "slack.reaction_added"
+    "slack.message"
   ],
   "watch": [
     "watch.fallback"

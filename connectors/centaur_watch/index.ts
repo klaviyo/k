@@ -23,7 +23,6 @@ export type WatchSignalKind =
   | "linear.issue_updated"
   | "linear.issue_closed"
   | "slack.message"
-  | "slack.reaction_added"
   | "watch.fallback";
 
 export type WatchStatus = "active" | "paused" | "released" | "expired";
@@ -52,7 +51,8 @@ export interface SessionWatch {
 export interface ClaimWatchArgs {
   /**
    * Canonical resource key, e.g. `github:pr:org/repo#42`,
-   * `slack:thread:C01234ABC:1700000000.123456`, or `linear:issue:ENG-123`.
+   * `slack:thread:C01234ABC:1700000000.123456`, or
+   * `linear:issue:<uuid>` (use `issue.id` from `connectors/linear`).
    */
   resource_key: string;
   /** Session thread key; defaults to `ctx.context.thread_key` when running inside a session sandbox. */

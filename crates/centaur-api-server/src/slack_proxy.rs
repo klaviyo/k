@@ -1825,6 +1825,22 @@ async fn ensure_slack_channel_allowed(
     ))
 }
 
+/// Checks current Slack visibility for a watch claiming the default history access.
+pub(crate) async fn has_public_slack_history(channel_id: &str) -> Result<bool, ApiError> {
+    let config = slack_proxy_config()?;
+    match fetch_slack_channel_info(http_client(), config, channel_id).await {
+        Ok(channel) => {
+            Ok(slack_channel_has_default_access(&channel) && !channel.is_im && !channel.is_mpim)
+        }
+        Err(ApiError::BadRequest(message))
+            if message == "Slack conversations.info failed: channel_not_found" =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn slack_channel_has_default_access(channel: &SlackChannel) -> bool {
     !channel.is_private && channel.is_member
 }

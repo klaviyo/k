@@ -79,7 +79,7 @@ export interface UpdateWatchArgs {
   thread_key?: string;
   /** Updated commit SHA after pushing a new commit. */
   head_sha?: string;
-  /** Monotonic cursor watermark (e.g. posted Slack message `ts` or latest Linear ISO timestamp). */
+  /** Monotonic watermark for events already read (e.g. Slack message `ts` or Linear ISO timestamp). */
   cursor?: string;
   /** New TTL in seconds from now. */
   ttl_seconds?: number;

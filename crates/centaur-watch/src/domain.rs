@@ -45,6 +45,8 @@ pub enum WatchError {
     NotFound,
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    #[error("authorization check failed: {0}")]
+    Authorization(String),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("database error: {0}")]
@@ -433,6 +435,7 @@ pub struct WatchDispatch {
     pub kinds: Vec<SignalKind>,
     pub terminal: bool,
     pub since_cursor: Option<String>,
+    pub target_cursor: Option<String>,
     pub prepared_input: Option<serde_json::Value>,
     pub execution_id: Option<String>,
     pub phase: DispatchPhase,
@@ -482,6 +485,12 @@ pub struct PatchWatchInput {
 pub struct InboundSignal {
     /// Namespaced signal kind token (e.g. `github.ci_failed`, `slack.message`, `linear.comment`).
     pub kind: SignalKind,
+    /// Additional changes from the same event, applied atomically.
+    #[serde(default)]
+    pub kinds: Vec<SignalKind>,
+    /// Session thread that already received this event directly.
+    #[serde(default)]
+    pub origin_thread_key: Option<String>,
     /// Canonical resource key when known (e.g. `github:pr:org/repo#42`, `slack:thread:C123:1700000000.123456`, `linear:issue:eng-123`).
     #[serde(default)]
     pub resource_key: Option<String>,
@@ -493,36 +502,51 @@ pub struct InboundSignal {
     #[serde(default)]
     pub head_sha: Option<String>,
     /// Monotonic event cursor/timestamp (e.g. Slack `ts` or Linear RFC3339 timestamp)
-    /// used to suppress echoes/replays and advance the watch watermark on dispatch.
+    /// used to suppress replays and advance the watch watermark after successful dispatch.
     #[serde(default)]
     pub cursor: Option<String>,
     /// Optional override for whether this signal schedules a wake turn;
-    /// defaults to `self.kind.default_wake()`.
+    /// defaults to true if any kind wakes by default.
     #[serde(default)]
     pub wake: Option<bool>,
-    /// Optional override for whether this signal marks a terminal resource state;
-    /// defaults to `self.kind.default_terminal()`.
+    /// Marks a terminal resource state when true or when any kind is terminal.
     #[serde(default)]
     pub terminal: Option<bool>,
     /// Optional override for coalescing debounce window in seconds (`0..=300`);
-    /// defaults to `self.kind.default_debounce_secs()`.
+    /// defaults to the shortest debounce across the kinds.
     #[serde(default)]
     pub debounce_seconds: Option<i64>,
 }
 
 impl InboundSignal {
+    fn all_kinds(&self) -> impl Iterator<Item = SignalKind> + '_ {
+        std::iter::once(self.kind).chain(self.kinds.iter().copied())
+    }
+
+    pub fn effective_kinds(&self) -> Vec<SignalKind> {
+        self.all_kinds()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn effective_wake(&self) -> bool {
-        self.wake.unwrap_or_else(|| self.kind.default_wake())
+        self.wake
+            .unwrap_or_else(|| self.all_kinds().any(SignalKind::default_wake))
     }
 
     pub fn effective_terminal(&self) -> bool {
-        self.terminal
-            .unwrap_or_else(|| self.kind.default_terminal())
+        self.terminal == Some(true) || self.all_kinds().any(SignalKind::default_terminal)
     }
 
     pub fn effective_debounce_secs(&self) -> i64 {
         self.debounce_seconds
-            .unwrap_or_else(|| self.kind.default_debounce_secs())
+            .unwrap_or_else(|| {
+                self.all_kinds()
+                    .map(SignalKind::default_debounce_secs)
+                    .min()
+                    .unwrap_or(0)
+            })
             .clamp(0, MAX_DEBOUNCE_SECS)
     }
 }
@@ -533,7 +557,7 @@ pub struct SignalApplyResult {
     pub matched_watches: u64,
 }
 
-/// Pluggable authorization seam checked before claiming a watch on a resource.
+/// Pluggable authorization seam checked before claiming or submitting a watch.
 ///
 /// The default `AllowAllAuthorizer` keeps `centaur-api-server` free of provider
 /// read credentials while allowing live provider read-permission checks to be
@@ -544,6 +568,7 @@ pub trait ResourceAuthorizer: Send + Sync {
         &self,
         principal: &str,
         resource_key: &str,
+        thread_key: &str,
     ) -> Result<(), WatchError>;
 }
 
@@ -558,6 +583,7 @@ impl ResourceAuthorizer for AllowAllAuthorizer {
         &self,
         _principal: &str,
         _resource_key: &str,
+        _thread_key: &str,
     ) -> Result<(), WatchError> {
         Ok(())
     }
@@ -583,8 +609,7 @@ pub fn normalize_resource_key(raw: &str) -> Result<String, WatchError> {
 
     let lowered = trimmed.to_ascii_lowercase();
     let mut parts = lowered.splitn(3, ':');
-    let (Some(provider), Some(kind), Some(identifier)) =
-        (parts.next(), parts.next(), parts.next())
+    let (Some(provider), Some(kind), Some(identifier)) = (parts.next(), parts.next(), parts.next())
     else {
         return Err(WatchError::InvalidResourceKey(
             "expected '<provider>:<kind>:<identifier>'".into(),
@@ -604,15 +629,10 @@ pub fn normalize_resource_key(raw: &str) -> Result<String, WatchError> {
             ));
         };
         normalize_repo(repo).map_err(|err| WatchError::InvalidResourceKey(err.to_string()))?;
-        let parsed: u64 = pr_num.parse().map_err(|_| {
+        let number = positive_integer(pr_num).ok_or_else(|| {
             WatchError::InvalidResourceKey("pull request number must be a positive integer".into())
         })?;
-        if parsed == 0 {
-            return Err(WatchError::InvalidResourceKey(
-                "pull request number must be positive".into(),
-            ));
-        }
-        return Ok(lowered);
+        return Ok(format!("github:pr:{repo}#{number}"));
     }
 
     if provider == "slack" && kind == "thread" {
@@ -626,11 +646,9 @@ pub fn normalize_resource_key(raw: &str) -> Result<String, WatchError> {
                 "slack channel_id must start with C, G, or D followed by alphanumerics".into(),
             ));
         }
-        if !is_slack_ts(thread_ts) {
-            return Err(WatchError::InvalidResourceKey(
-                "slack thread_ts must match '<digits>.<digits>'".into(),
-            ));
-        }
+        let thread_ts = normalize_slack_ts(thread_ts).ok_or_else(|| {
+            WatchError::InvalidResourceKey("slack thread_ts must match '<digits>.<digits>'".into())
+        })?;
         // Slack Web API channel IDs are uppercase (`C...`, `G...`, `D...`).
         return Ok(format!(
             "slack:thread:{}:{thread_ts}",
@@ -649,15 +667,10 @@ pub fn normalize_resource_key(raw: &str) -> Result<String, WatchError> {
                 "linear team key must be alphanumeric starting with a letter".into(),
             ));
         }
-        let parsed: u64 = issue_num.parse().map_err(|_| {
+        let number = positive_integer(issue_num).ok_or_else(|| {
             WatchError::InvalidResourceKey("linear issue number must be a positive integer".into())
         })?;
-        if parsed == 0 {
-            return Err(WatchError::InvalidResourceKey(
-                "linear issue number must be positive".into(),
-            ));
-        }
-        return Ok(lowered);
+        return Ok(format!("linear:issue:{team_key}-{number}"));
     }
 
     Ok(lowered)
@@ -688,11 +701,7 @@ pub fn normalize_repo(raw: &str) -> Result<String, WatchError> {
             "repo must match '<owner>/<repo>'".into(),
         ));
     };
-    if owner.is_empty()
-        || repo.is_empty()
-        || !is_repo_segment(owner)
-        || !is_repo_segment(repo)
-    {
+    if owner.is_empty() || repo.is_empty() || !is_repo_segment(owner) || !is_repo_segment(repo) {
         return Err(WatchError::InvalidSignal(
             "repo contains invalid owner or repository characters".into(),
         ));
@@ -711,46 +720,64 @@ pub fn normalize_head_sha(raw: &str) -> Result<String, WatchError> {
     Ok(trimmed)
 }
 
-/// Validates and canonicalizes an event cursor/watermark.
-///
-/// - RFC3339 / ISO-8601 timestamps (e.g. Linear `updatedAt` / `createdAt`) are
-///   normalized to fixed-width UTC microsecond precision
-///   (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) so lexicographical comparison in SQL matches
-///   chronological order regardless of input timezone or fractional digits.
-/// - Slack timestamps (`<digits>.<digits>`, e.g. `1700000000.123456`) are
-///   preserved verbatim so they can be passed directly to `conversations.replies`.
-/// - Other opaque monotonic cursors must be 1..=128 non-whitespace ASCII bytes.
+/// Validates an opaque event cursor and normalizes RFC3339 timestamps to UTC microseconds.
 pub fn normalize_cursor(raw: &str) -> Result<String, WatchError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    validate_cursor_chars(raw)?;
+    match OffsetDateTime::parse(raw, &Rfc3339) {
+        Ok(dt) => format_rfc3339_cursor(dt),
+        Err(_) => Ok(raw.to_owned()),
+    }
+}
+
+/// Validates a cursor against the resource provider's event format.
+pub fn normalize_cursor_for_resource(resource_key: &str, raw: &str) -> Result<String, WatchError> {
+    validate_cursor_chars(raw)?;
+    if resource_key.starts_with("slack:thread:") {
+        return normalize_slack_ts(raw)
+            .ok_or_else(|| WatchError::InvalidCursor("expected a Slack timestamp".into()));
+    }
+    if resource_key.starts_with("linear:issue:") {
+        let dt = OffsetDateTime::parse(raw, &Rfc3339)
+            .map_err(|_| WatchError::InvalidCursor("expected an RFC3339 timestamp".into()))?;
+        return format_rfc3339_cursor(dt);
+    }
+    normalize_cursor(raw)
+}
+
+fn validate_cursor_chars(raw: &str) -> Result<(), WatchError> {
+    if raw.is_empty() || raw.len() > 128 {
         return Err(WatchError::InvalidCursor(
             "must be between 1 and 128 characters".into(),
         ));
     }
-    if trimmed
+    if !raw
         .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        .all(|b| b.is_ascii_alphanumeric() || b"._:+-".contains(&b))
     {
         return Err(WatchError::InvalidCursor(
-            "must not contain whitespace or control characters".into(),
+            "must contain only ASCII letters, digits, or ._:+-".into(),
         ));
     }
+    Ok(())
+}
 
-    if let Ok(dt) = OffsetDateTime::parse(trimmed, &Rfc3339) {
-        let utc = dt.to_offset(UtcOffset::UTC);
-        return Ok(format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
-            utc.year(),
-            utc.month() as u8,
-            utc.day(),
-            utc.hour(),
-            utc.minute(),
-            utc.second(),
-            utc.microsecond(),
-        ));
-    }
-
-    Ok(trimmed.to_owned())
+fn format_rfc3339_cursor(dt: OffsetDateTime) -> Result<String, WatchError> {
+    let utc = dt
+        .checked_to_offset(UtcOffset::UTC)
+        .filter(|utc| (0..=9999).contains(&utc.year()))
+        .ok_or_else(|| {
+            WatchError::InvalidCursor("UTC year must be between 0000 and 9999".into())
+        })?;
+    Ok(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        utc.year(),
+        utc.month() as u8,
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.microsecond(),
+    ))
 }
 
 /// Validates watch TTL seconds against configured bounds.
@@ -777,6 +804,9 @@ pub fn format_wake_prompt(
     since_cursor: Option<&str>,
 ) -> String {
     let kinds_csv = format_kinds_csv(kinds);
+    let since_cursor =
+        since_cursor.and_then(|cursor| normalize_cursor_for_resource(resource_key, cursor).ok());
+    let since_cursor = since_cursor.as_deref();
     let cursor_suffix = match since_cursor {
         Some(cursor) if !cursor.is_empty() => format!(" (since cursor: {cursor})"),
         _ => String::new(),
@@ -785,20 +815,25 @@ pub fn format_wake_prompt(
     if resource_key.starts_with("slack:thread:") {
         let inspect_note = match since_cursor {
             Some(cursor) if !cursor.is_empty() => format!(
-                "Inspect new replies in {resource_key} using `slack.thread_replies` with `oldest: \"{cursor}\"` and `inclusive: false` (and resolve senders if needed), then take the appropriate next step or update the user concisely."
+                "Inspect new replies in {resource_key} using `slack.thread_replies` with `oldest: \"{cursor}\"` and `inclusive: false`. Slack includes the thread parent (`ts === thread_ts`) as `messages[0]` even with these filters. Count only replies with `ts > {cursor}` as new messages."
             ),
             _ => format!(
-                "Inspect the current replies in {resource_key} using `slack.thread_replies` to see the messages and who sent them, then take the appropriate next step or update the user concisely."
+                "Inspect the current replies in {resource_key} using `slack.thread_replies` to see the messages and who sent them."
             ),
         };
         let lifecycle_note = if terminal {
-            " The resource reached a terminal state, so this watch has been automatically expired."
+            " The resource reached a terminal state. The watch expires when this wake completes unless there is a newer change."
         } else {
-            " If no further follow-up is needed, release this watch; if you post a reply in the watched thread, update the watch cursor to your posted message's ts so you do not echo your own message."
+            " If no further follow-up is needed, release this watch."
+        };
+        let reaction_note = if kinds.contains(&SignalKind::Slack(SlackSignalKind::ReactionAdded)) {
+            " Inspect `messages[0].reactions` for the parent message's reactions."
+        } else {
+            ""
         };
         return format!(
             "[centaur-watch] Signal received for {resource_key} (role: {role}){cursor_suffix}: {kinds_csv}.\n\
-             {inspect_note}{lifecycle_note}"
+             {inspect_note}{reaction_note} Then take the appropriate next step or update the user concisely.{lifecycle_note}"
         );
     }
 
@@ -812,9 +847,9 @@ pub fn format_wake_prompt(
             ),
         };
         let lifecycle_note = if terminal {
-            " The resource reached a terminal state, so this watch has been automatically expired."
+            " The resource reached a terminal state. The watch expires when this wake completes unless there is a newer change."
         } else {
-            " If no further follow-up is needed, release this watch; if you post a comment or update the issue, update the watch cursor to the latest timestamp so you do not echo your own change."
+            " If no further follow-up is needed, release this watch."
         };
         return format!(
             "[centaur-watch] Signal received for {resource_key} (role: {role}){cursor_suffix}: {kinds_csv}.\n\
@@ -823,7 +858,7 @@ pub fn format_wake_prompt(
     }
 
     let lifecycle_note = if terminal {
-        " The resource reached a terminal state, so this watch has been automatically expired."
+        " The resource reached a terminal state. The watch expires when this wake completes unless there is a newer change."
     } else {
         " If no further follow-up is needed, release this watch; if you push a new commit, update the watch head_sha."
     };
@@ -862,11 +897,7 @@ fn is_repo_segment(value: &str) -> bool {
         && value != "."
         && value != ".."
         && value.bytes().all(|b| {
-            b.is_ascii_lowercase()
-                || b.is_ascii_digit()
-                || b == b'-'
-                || b == b'_'
-                || b == b'.'
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
         })
 }
 
@@ -874,22 +905,35 @@ fn is_slack_channel_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 2
         && matches!(bytes[0], b'c' | b'g' | b'd')
-        && bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-fn is_slack_ts(value: &str) -> bool {
-    let Some((secs, frac)) = value.split_once('.') else {
-        return false;
-    };
-    !secs.is_empty()
-        && !frac.is_empty()
-        && secs.bytes().all(|b| b.is_ascii_digit())
-        && frac.bytes().all(|b| b.is_ascii_digit())
+fn normalize_slack_ts(value: &str) -> Option<String> {
+    let (secs, frac) = value.split_once('.')?;
+    if !(1..=12).contains(&secs.len())
+        || !(1..=6).contains(&frac.len())
+        || !secs.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let secs = secs.parse::<u64>().ok()?;
+    Some(format!("{secs}.{frac:0<6}"))
+}
+
+fn positive_integer(value: &str) -> Option<u64> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|&number| number > 0)
 }
 
 fn is_linear_team_key(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
         && bytes[0].is_ascii_lowercase()
-        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }

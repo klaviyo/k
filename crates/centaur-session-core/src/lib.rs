@@ -355,10 +355,15 @@ impl ThreadKey {
         (!slug.is_empty()).then_some(slug)
     }
 
+    /// The Slack channel addressed by this thread key, including top-level DMs.
+    pub fn slack_channel_id(&self) -> Option<&str> {
+        slack_destination_parts(self.as_str()).map(|(channel_id, _)| channel_id)
+    }
+
     /// Whether this thread key addresses a Slack 1:1 direct message (`D...`).
     pub fn is_slack_dm(&self) -> bool {
-        slack_destination_parts(self.as_str())
-            .is_some_and(|(channel_id, _)| channel_id.starts_with('D'))
+        self.slack_channel_id()
+            .is_some_and(|channel_id| channel_id.starts_with('D'))
     }
 }
 

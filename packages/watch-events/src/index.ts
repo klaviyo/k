@@ -57,18 +57,22 @@ export type InboundWatchSignal<
   K extends WatchSignalKind = WatchSignalKind,
 > = {
   kind: K;
+  /** Additional changes from the same event, applied atomically. */
+  kinds?: K[];
+  /** Session thread that already received this event directly. */
+  origin_thread_key?: string;
   resource_key?: string;
   repo?: string;
   head_sha?: string;
   /**
    * Monotonic event cursor/watermark (e.g. Slack message `ts` or Linear RFC3339
-   * timestamp). Non-terminal signals with `cursor <= watch.cursor` are ignored
-   * to prevent echoes/replays, and dispatching advances the watch watermark.
+   * timestamp). The completed and in-flight watermarks suppress replayed signals.
+   * A successful dispatch advances the completed watermark.
    */
   cursor?: string;
-  /** Override whether the signal wakes the session (defaults to the kind's canonical behavior). */
+  /** Override whether the signal wakes the session (defaults to true if any kind wakes by default). */
   wake?: boolean;
-  /** Override whether the signal auto-expires the watch on dispatch. */
+  /** Expire the watch after a successful wake when true or when any kind is terminal. */
   terminal?: boolean;
   /** Override coalescing debounce window in seconds (`0..=300`). */
   debounce_seconds?: number;

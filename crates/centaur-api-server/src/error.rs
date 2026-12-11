@@ -72,6 +72,7 @@ impl From<centaur_watch::WatchError> for ApiError {
             | centaur_watch::WatchError::InvalidTtl(msg) => Self::BadRequest(msg),
             centaur_watch::WatchError::NotFound => Self::NotFound("watch not found".to_owned()),
             centaur_watch::WatchError::Unauthorized(msg) => Self::Forbidden(msg),
+            centaur_watch::WatchError::Authorization(msg) => Self::Internal(msg),
             centaur_watch::WatchError::Conflict(msg) => Self::Unprocessable(msg),
             centaur_watch::WatchError::Database(err) => Self::Sqlx(err),
         }

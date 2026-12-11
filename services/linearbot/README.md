@@ -169,6 +169,7 @@ mentionable and assignable in the first place, not an agent-session add-on.
 | `LINEARBOT_USER_NAME` | — | Bot display name for mention parsing, default `centaur` (the bot also derives its real handle/name from its own token). |
 | `LINEARBOT_LOG_LEVEL` | — | `debug`/`info`/`warn`/`error`, default `info`. |
 | `LINEARBOT_AGENT_SESSIONS` | — | Runs turns in Linear agent sessions unless set to `false`/`0`/`no`/`off`, which keeps the comment-thread model (an unrecognized value logs a warning and stays on). Default on. Helm value `linearbot.agentSessions`. |
+| `LINEARBOT_WATCH_SIGNALS` | — | Forwards verified issue and comment events to api-rs watches in the background. Default off. Helm value `linearbot.watchSignals`. |
 | `SESSION_IDLE_TIMEOUT_MS` / `SESSION_MAX_DURATION_MS` | — | Forwarded to api-rs executes. |
 
 ## Patched adapter

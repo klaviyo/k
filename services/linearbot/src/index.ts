@@ -104,7 +104,6 @@ import {
   createIssueIdentifierCache,
   relayLinearWatchSignals,
   resolveLinearIssueIdentifier,
-  WatchSignalRelayError,
 } from "./watch-signals";
 
 export type {
@@ -318,6 +317,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         botUserId = undefined;
       }
     }
+    let originThreadKey: string | undefined;
     if (awaitHandoff) {
       if (sessionEvent) {
         // Index the session under its issue so ordinary comments on the issue
@@ -351,7 +351,6 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         requestContext.run(context, () =>
           handleIssueAssignment(rawBody, handlerInput),
         );
-      if (handled) handoffTasks.push(handled);
       // The person pressed stop in the agent session.
       if (sessionEvent?.stop) {
         handoffTasks.push(
@@ -365,29 +364,11 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         );
       }
       try {
-        await Promise.all(handoffTasks);
+        const [threadKey] = await Promise.all([handled, ...handoffTasks]);
+        originThreadKey = threadKey ?? undefined;
       } catch (error) {
         if (isRetryableSessionApiError(error))
           context.retryableErrors.push(error);
-      }
-    }
-    let watchError: WatchSignalRelayError | undefined;
-    if (issueIdentifiers) {
-      try {
-        await relayLinearWatchSignals(rawBody, {
-          apiUrl: options.apiUrl,
-          apiKey: options.apiKey,
-          botUserId,
-          issueIdentifiers,
-          fetch: options.fetch,
-        });
-      } catch (error) {
-        if (!(error instanceof WatchSignalRelayError)) throw error;
-        watchError = error;
-        logger.warn("linearbot_watch_signal_relay_failed", {
-          error: error.message,
-          status: error.status,
-        });
       }
     }
     if (context.retryableErrors.length > 0) {
@@ -398,10 +379,23 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         status: 503,
       });
     }
-    if (watchError) {
-      return new globalThis.Response("watch signal relay failed", {
-        status: watchError.status,
-      });
+    if (issueIdentifiers) {
+      waitUntil(
+        c,
+        relayLinearWatchSignals(rawBody, {
+          apiUrl: options.apiUrl,
+          apiKey: options.apiKey,
+          botUserId,
+          issueIdentifiers,
+          fetch: options.fetch,
+          logger,
+          originThreadKey,
+        }).catch((error) => {
+          logger.warn("linearbot_watch_signal_relay_failed", {
+            error: errorMessage(error),
+          });
+        }),
+      );
     }
     return new globalThis.Response(await response.text(), {
       headers: response.headers,
@@ -856,14 +850,15 @@ async function routeIssueCommentToSession(
   event: IssueCommentEvent,
   rootCommentId: string,
   input: ThreadHandlerInput,
-): Promise<void> {
+): Promise<string | undefined> {
   const { chat, options } = input;
   const issueState =
     (await chat.thread(`linear:${event.issueId}`).state) ?? {};
   const sessions = issueState.issueSessions ?? [];
   // A comment in a session's own comment thread arrives as that session's
   // `prompted` event.
-  if (sessions.some((s) => s.rootCommentId === rootCommentId)) return;
+  const source = sessions.find((s) => s.rootCommentId === rootCommentId);
+  if (source) return source.threadKey;
   const target = sessions.at(-1);
   if (!target) return;
   const threadKey = target.threadKey;
@@ -881,7 +876,7 @@ async function routeIssueCommentToSession(
     traceLog(options, "linearbot_followup_duplicate_skipped", trace, {
       comment_id: event.commentId,
     });
-    return;
+    return threadKey;
   }
   const serialized = await serializeMessage(
     issueCommentMessage(event, threadKey),
@@ -920,6 +915,7 @@ async function routeIssueCommentToSession(
       comment_id: event.commentId,
     });
   }
+  return threadKey;
 }
 
 /**
@@ -1005,7 +1001,7 @@ async function stopSessionTurn(
 function handleCommentMention(
   rawBody: string,
   input: ThreadHandlerInput,
-): Promise<void> | null {
+): Promise<string> | null {
   // Agent-session model: Linear opens an agent session for every mention, and
   // that session runs the turn (handleSessionMessage).
   if (input.options.agentSessions) return null;
@@ -1045,7 +1041,7 @@ function handleCommentMention(
       traceLog(options, "linearbot_comment_duplicate_skipped", trace, {
         comment_id: event.commentId,
       });
-      return;
+      return threadKey;
     }
     // Claim before the background run so a redelivery never double-replies.
     await thread.setState({
@@ -1082,6 +1078,7 @@ function handleCommentMention(
         trace,
       }),
     );
+    return threadKey;
   })();
 }
 
@@ -1097,7 +1094,7 @@ function handleCommentMention(
 function handleThreadFollowup(
   rawBody: string,
   input: ThreadHandlerInput,
-): Promise<void> | null {
+): Promise<string | undefined> | null {
   const event = parseIssueCommentWebhook(rawBody);
   if (!event) return null;
   // Mentions are answered by handleCommentMention; only ingest the rest here.
@@ -1142,8 +1139,7 @@ function handleThreadFollowup(
       (threadState.repliedCommentIds ?? []).length > 0;
     if (!isActiveThread) {
       if (options.agentSessions) {
-        await routeIssueCommentToSession(event, rootCommentId, input);
-        return;
+        return routeIssueCommentToSession(event, rootCommentId, input);
       }
       traceLog(options, "linearbot_followup_inactive_thread_skipped", trace, {
         comment_id: event.commentId,
@@ -1154,7 +1150,7 @@ function handleThreadFollowup(
       traceLog(options, "linearbot_followup_duplicate_skipped", trace, {
         comment_id: event.commentId,
       });
-      return;
+      return threadKey;
     }
     // Claim before the background append so a redelivery never double-appends.
     await thread.setState({
@@ -1169,6 +1165,7 @@ function handleThreadFollowup(
     backgroundWaitUntil(
       appendThreadFollowup({ options, serialized, threadKey, trace }),
     );
+    return threadKey;
   })();
 }
 
@@ -1218,7 +1215,7 @@ async function appendThreadFollowup(input: {
 function handleIssueAssignment(
   rawBody: string,
   input: ThreadHandlerInput,
-): Promise<void> | null {
+): Promise<string> | null {
   // Agent-session model: Linear opens an agent session for every delegation,
   // and that session runs the turn (handleSessionMessage).
   if (input.options.agentSessions) return null;
@@ -1245,7 +1242,7 @@ function handleIssueAssignment(
       traceLog(options, "linearbot_assignment_duplicate_skipped", trace, {
         issue_id: event.issueId,
       });
-      return;
+      return threadKey;
     }
     await thread.setState({ lastAssignmentTrigger: event.updatedAt });
     const client = (thread.adapter as unknown as LinearSessionCapableAdapter)
@@ -1267,6 +1264,7 @@ function handleIssueAssignment(
         trace,
       }),
     );
+    return threadKey;
   })();
 }
 

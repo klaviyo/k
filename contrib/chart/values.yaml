@@ -1079,6 +1079,7 @@ linearbot:
   # webhook must subscribe to agent session events, or mentions and delegations
   # get no answer. False keeps the comment-thread model.
   agentSessions: true
+  watchSignals: false
   extraEnv: {}
   resources: {}
 

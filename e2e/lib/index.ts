@@ -589,29 +589,7 @@ export const scheduledTasks = {
   async create(options: { prompt: string; channel: Channel; cron: string | null; as?: SlackUser }): Promise<ScheduledTask> {
     const user = options.as ?? USER
     const name = `e2e-${randomUUID().slice(0, 8)}`
-    // The author's Console account, Slack identity, and the channel the bot
-    // is in, as Slack sign-in and the channel catalog would have left them.
-    // Concurrent tests share them, so every write is an idempotent upsert.
-    const digest = await Bun.password.hash(AUTHOR_PASSWORD, { algorithm: 'bcrypt', cost: 4 })
-    const [account] = await ironControlDb`
-      insert into users (email, name, status, password_digest, created_at, updated_at)
-      values (${user.email}, ${user.displayName}, 'active', ${digest},
-              now() at time zone 'UTC', now() at time zone 'UTC')
-      on conflict (email) do update set status = 'active', password_digest = excluded.password_digest,
-        updated_at = excluded.updated_at
-      returning id`
-    await ironControlDb`
-      insert into user_identities (user_id, provider, subject, team_id, created_at, updated_at)
-      values (${account.id}, 'slack', ${user.id}, ${user.teamId}, now() at time zone 'UTC', now() at time zone 'UTC')
-      on conflict (provider, subject) do nothing`
-    await ironControlDb`
-      insert into slack_bot_channels (team_id, channel_id, bot_user_id, name, private, active, archived,
-                                      created_at, updated_at)
-      values (${user.teamId}, ${options.channel.id}, ${BOT.userId}, ${options.channel.name}, false, true, false,
-              now() at time zone 'UTC', now() at time zone 'UTC')
-      on conflict (team_id, channel_id) do update set bot_user_id = excluded.bot_user_id, name = excluded.name,
-        private = false, active = true, archived = false, updated_at = excluded.updated_at`
-    const session = await consoleSession(user.email, AUTHOR_PASSWORD)
+    const session = await authorConsoleSession(user, options.channel)
     const { data } = await session.ok('POST', '/api/v1/console/scheduled_tasks', {
       data: {
         name,
@@ -649,6 +627,24 @@ export const scheduledTasks = {
     }
   },
   /**
+   * Asks Console to create a task with `cron` and returns its answer, for a
+   * schedule Console is expected to refuse.
+   */
+  async tryCreate(options: { channel: Channel; cron: string; as?: SlackUser }): Promise<{ status: number; body: any }> {
+    const user = options.as ?? USER
+    const session = await authorConsoleSession(user, options.channel)
+    return session.request('POST', '/api/v1/console/scheduled_tasks', {
+      data: {
+        name: `e2e-${randomUUID().slice(0, 8)}`,
+        prompt: 'This task is never created.',
+        delivery_mode: 'channel',
+        delivery_channel: options.channel.id,
+        schedule_preset: 'cron',
+        cron_expression: options.cron
+      }
+    })
+  },
+  /**
    * Makes the task due now, as if its next run had arrived. Schedules must
    * leave an hour between runs, so a test cannot wait for one to come due.
    */
@@ -670,12 +666,51 @@ export const scheduledTasks = {
     const session = await authorSession(task)
     await session.ok('PATCH', `/api/v1/console/scheduled_tasks/${task.oid}`, { data: { enabled: false } })
   },
+  /**
+   * The author deletes the task in Console. An owner may hold only so many
+   * tasks with a schedule, so tests that create one delete it when done.
+   */
+  async remove(task: ScheduledTask): Promise<void> {
+    const session = await authorSession(task)
+    await session.ok('DELETE', `/api/v1/console/scheduled_tasks/${task.oid}`)
+  },
   /** The bot leaves the channel, as Console's channel catalog would record it. */
   async botLeaves(channel: Channel): Promise<void> {
     await ironControlDb`
       update slack_bot_channels set active = false, updated_at = now() at time zone 'UTC'
       where channel_id = ${channel.id}`
   }
+}
+
+/**
+ * Signs `user` in to Console as a task author who can deliver to `channel`:
+ * their Console account, Slack identity, and the channel the bot is in, as
+ * Slack sign-in and the channel catalog would have left them.
+ */
+async function authorConsoleSession(user: SlackUser, channel: Channel) {
+  // The author's Console account, Slack identity, and the channel the bot
+  // is in, as Slack sign-in and the channel catalog would have left them.
+  // Concurrent tests share them, so every write is an idempotent upsert.
+  const digest = await Bun.password.hash(AUTHOR_PASSWORD, { algorithm: 'bcrypt', cost: 4 })
+  const [account] = await ironControlDb`
+    insert into users (email, name, status, password_digest, created_at, updated_at)
+    values (${user.email}, ${user.displayName}, 'active', ${digest},
+            now() at time zone 'UTC', now() at time zone 'UTC')
+    on conflict (email) do update set status = 'active', password_digest = excluded.password_digest,
+      updated_at = excluded.updated_at
+    returning id`
+  await ironControlDb`
+    insert into user_identities (user_id, provider, subject, team_id, created_at, updated_at)
+    values (${account.id}, 'slack', ${user.id}, ${user.teamId}, now() at time zone 'UTC', now() at time zone 'UTC')
+    on conflict (provider, subject) do nothing`
+  await ironControlDb`
+    insert into slack_bot_channels (team_id, channel_id, bot_user_id, name, private, active, archived,
+                                    created_at, updated_at)
+    values (${user.teamId}, ${channel.id}, ${BOT.userId}, ${channel.name}, false, true, false,
+            now() at time zone 'UTC', now() at time zone 'UTC')
+    on conflict (team_id, channel_id) do update set bot_user_id = excluded.bot_user_id, name = excluded.name,
+      private = false, active = true, archived = false, updated_at = excluded.updated_at`
+  return consoleSession(user.email, AUTHOR_PASSWORD)
 }
 
 /** The password e2e gives scheduled-task authors, who otherwise sign in with Slack. */

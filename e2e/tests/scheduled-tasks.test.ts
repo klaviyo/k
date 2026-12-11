@@ -75,6 +75,7 @@ test.concurrent('a due task runs on its schedule and posts its answer to Slack',
   expect(message.user).not.toBe(USER.id)
   const [request] = await model.requests(answer)
   expect(request).toBeDefined()
+  await scheduledTasks.remove(task)
 }, turnTimeoutMs + 180_000)
 
 test.concurrent('Run now starts a manual task without scheduling it', async () => {
@@ -114,4 +115,16 @@ test.concurrent('a task whose channel the bot left is refused with the reason', 
   const after = await scheduledTasks.get(task.id)
   expect(after.lastError).toBe(reason)
   expect(after.lastRunId).toBeNull()
+}, 60_000)
+
+test.concurrent('a schedule that runs more often than hourly is refused', async () => {
+  for (const cron of ['* * * * *', '*/30 * * * *', '0,30 9 * * *']) {
+    const { status, body } = await scheduledTasks.tryCreate({ channel: CHANNEL, cron })
+    expect(status).toBe(422)
+    expect(JSON.stringify(body)).toContain('must leave at least an hour between runs')
+  }
+  // Exactly an hour apart is accepted.
+  const hourly = await scheduledTasks.create({ prompt: 'Hourly check.', channel: CHANNEL, cron: '0 * * * *' })
+  expect(hourly.nextRunAt).not.toBeNull()
+  await scheduledTasks.remove(hourly)
 }, 60_000)

@@ -12,6 +12,7 @@
   "dependencies": {
     "@centaur/harness-events": "workspace:*",
     "@centaur/rendering": "workspace:*",
+    "@centaur/webhook-observability": "workspace:*",
     "@chat-adapter/linear": "4.31.0",
     "@chat-adapter/state-pg": "4.31.0",
     "@linear/sdk": "^104.0.0",

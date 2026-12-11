@@ -32,6 +32,10 @@ import {
   type ChatSDKStreamChunk,
   type RendererEvent
 } from '@centaur/rendering'
+import {
+  buildWebhookShapeLog,
+  WEBHOOK_SHAPE_LOG_EVENT
+} from '@centaur/webhook-observability'
 import { conflateChatSdkStream } from './conflate'
 import {
   buildGenerativeUiCard,
@@ -700,6 +704,16 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         logger.warn('slackbotv2_webhook_signature_rejected', { error: errorMessage(error) })
         return new globalThis.Response('Invalid signature', { status: 401 })
       }
+      logger.info(
+        WEBHOOK_SHAPE_LOG_EVENT,
+        buildWebhookShapeLog({
+          contentType: c.req.header('content-type'),
+          eventType,
+          platform: 'slack',
+          rawBody,
+          route
+        })
+      )
       let allowed: boolean
       try {
         allowed = await isAllowedSlackWebhookBody(rawBody, options, logger)

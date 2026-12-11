@@ -94,6 +94,10 @@ import type {
   LinearSessionCapableAdapter,
 } from "./types";
 import {
+  buildWebhookShapeLog,
+  WEBHOOK_SHAPE_LOG_EVENT,
+} from "@centaur/webhook-observability";
+import {
   errorMessage,
   noopLogger,
   nowMs,
@@ -287,6 +291,17 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         },
       });
     });
+    if (response.ok) {
+      logger.info(
+        WEBHOOK_SHAPE_LOG_EVENT,
+        buildWebhookShapeLog({
+          contentType: c.req.header("content-type"),
+          platform: "linear",
+          rawBody,
+          route: c.req.path,
+        }),
+      );
+    }
     if (awaitHandoff && response.ok) {
       if (sessionEvent) {
         // Index the session under its issue so ordinary comments on the issue

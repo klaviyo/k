@@ -74,6 +74,18 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  packages/webhook-observability:
+    devDependencies:
+      '@types/bun':
+        specifier: ^1.4.5
+        version: 1.4.5
+      '@types/node':
+        specifier: ^26.6.11
+        version: 26.6.11
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
   services/console/web:
     dependencies:
       '@fontsource-variable/geist':
@@ -203,6 +215,9 @@ importers:
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
+      '@centaur/webhook-observability':
+        specifier: workspace:*
+        version: link:../../packages/webhook-observability
       '@chat-adapter/discord':
         specifier: 4.31.0
         version: 4.31.0(patch_hash=5e7e2b9ca636d7643d0329d215f92a9bda7565668f3460fb38da0e3b93b7d4ca)(zod@4.6.7)
@@ -252,6 +267,9 @@ importers:
       '@centaur/watch-events':
         specifier: workspace:*
         version: link:../../packages/watch-events
+      '@centaur/webhook-observability':
+        specifier: workspace:*
+        version: link:../../packages/webhook-observability
       '@chat-adapter/github':
         specifier: 4.31.0
         version: 4.31.0(zod@4.6.7)
@@ -301,6 +319,9 @@ importers:
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
+      '@centaur/webhook-observability':
+        specifier: workspace:*
+        version: link:../../packages/webhook-observability
       '@chat-adapter/linear':
         specifier: 4.31.0
         version: 4.31.0(patch_hash=fce7a692b030cfe3d325b020a4472b9424b8976aa2f7faded6ad4c83421e9132)(graphql@17.0.0)(zod@4.6.7)
@@ -350,6 +371,9 @@ importers:
       '@centaur/watch-events':
         specifier: workspace:*
         version: link:../../packages/watch-events
+      '@centaur/webhook-observability':
+        specifier: workspace:*
+        version: link:../../packages/webhook-observability
       '@chat-adapter/slack':
         specifier: 4.44.0
         version: 4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)
@@ -408,6 +432,9 @@ importers:
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
+      '@centaur/webhook-observability':
+        specifier: workspace:*
+        version: link:../../packages/webhook-observability
       '@chat-adapter/state-pg':
         specifier: 4.31.0
         version: 4.31.0(patch_hash=69262b03c278ca9d4af0bed7b4e05f9d7a5a36d3d79fad31df2a85da4d349274)(zod@4.6.7)

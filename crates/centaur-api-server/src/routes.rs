@@ -1805,6 +1805,31 @@ async fn invoke_workflow_webhook(
 
     let raw_body_sha256 = hex::encode(Sha256::digest(&raw_body));
     let body = parse_webhook_body(&headers, &raw_body)?;
+    let body_encoding = if raw_body.is_empty() {
+        "empty"
+    } else if content_type == "application/json" {
+        "json"
+    } else if content_type == "application/x-www-form-urlencoded" {
+        "form"
+    } else {
+        "non_json"
+    };
+    let shape = summarize_json_shape(&body);
+    let event_type = safe_webhook_discriminator(body.get("type"));
+    let action = safe_webhook_discriminator(body.get("action"));
+    let platform = spec.provider.as_deref().unwrap_or("workflow_webhook");
+    tracing::info!(
+        event = "webhook_payload_shape",
+        platform = platform,
+        slug = %spec.slug,
+        route = %uri.path(),
+        encoding = body_encoding,
+        body_bytes = raw_body.len(),
+        event_type = event_type.unwrap_or(""),
+        action = action.unwrap_or(""),
+        shape = %shape,
+        "webhook_payload_shape"
+    );
 
     // Edge pre-filter: drop events no handler could match, in-process, before
     // spawning a sandbox-backed run. Keeps org-wide webhooks cheap.
@@ -1889,6 +1914,87 @@ fn content_type(headers: &HeaderMap) -> String {
         })
         .trim()
         .to_ascii_lowercase()
+}
+
+const WEBHOOK_SHAPE_MAX_DEPTH: usize = 4;
+const WEBHOOK_SHAPE_MAX_KEYS: usize = 40;
+
+fn safe_webhook_discriminator(value: Option<&Value>) -> Option<&str> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty()
+        || text.len() > 64
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(text)
+}
+
+fn summarize_json_shape(value: &Value) -> Value {
+    summarize_json_shape_with_limits(value, 0, WEBHOOK_SHAPE_MAX_DEPTH, WEBHOOK_SHAPE_MAX_KEYS)
+}
+
+fn summarize_json_shape_with_limits(
+    value: &Value,
+    depth: usize,
+    max_depth: usize,
+    max_keys: usize,
+) -> Value {
+    match value {
+        Value::Null => Value::String("null".to_owned()),
+        Value::Bool(_) => Value::String("boolean".to_owned()),
+        Value::Number(_) => Value::String("number".to_owned()),
+        Value::String(text) => Value::String(
+            if text.trim().is_empty() {
+                "empty_string"
+            } else {
+                "string"
+            }
+            .to_owned(),
+        ),
+        Value::Array(items) => {
+            if items.is_empty() {
+                Value::Array(Vec::new())
+            } else if depth >= max_depth {
+                json!({ "$array_len": items.len(), "$sample": "{...}" })
+            } else {
+                json!({
+                    "$array_len": items.len(),
+                    "$sample": summarize_json_shape_with_limits(
+                        &items[0],
+                        depth + 1,
+                        max_depth,
+                        max_keys,
+                    ),
+                })
+            }
+        }
+        Value::Object(map) => {
+            if depth >= max_depth {
+                return Value::String("{...}".to_owned());
+            }
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys.iter().take(max_keys) {
+                if let Some(entry) = map.get(*key) {
+                    out.insert(
+                        (*key).clone(),
+                        summarize_json_shape_with_limits(entry, depth + 1, max_depth, max_keys),
+                    );
+                }
+            }
+            if keys.len() > max_keys {
+                out.insert(
+                    "$truncated_keys".to_owned(),
+                    Value::from(keys.len() - max_keys),
+                );
+            }
+            Value::Object(out)
+        }
+    }
 }
 
 fn parse_webhook_body(headers: &HeaderMap, raw_body: &[u8]) -> Result<Value, ApiError> {
@@ -2568,6 +2674,94 @@ mod webhook_tests {
         )
         .unwrap_err();
         assert!(matches!(error, ApiError::Internal(_)));
+    }
+
+    #[test]
+    fn summarize_json_shape_replaces_leaf_values_without_leaking_pii() {
+        let payload = json!({
+            "type": "AgentSessionEvent",
+            "action": "prompted",
+            "user": {
+                "email": "alice@example.com",
+                "name": "Alice Example",
+                "active": true,
+                "count": 42,
+                "blank": "   ",
+                "missing": null
+            },
+            "items": [
+                { "body": "super secret prompt", "id": "item-1" },
+                { "body": "second secret", "id": "item-2" }
+            ],
+            "empty": []
+        });
+
+        let shape = summarize_json_shape(&payload);
+        assert_eq!(
+            shape,
+            json!({
+                "action": "string",
+                "empty": [],
+                "items": {
+                    "$array_len": 2,
+                    "$sample": {
+                        "body": "string",
+                        "id": "string"
+                    }
+                },
+                "type": "string",
+                "user": {
+                    "active": "boolean",
+                    "blank": "empty_string",
+                    "count": "number",
+                    "email": "string",
+                    "missing": "null",
+                    "name": "string"
+                }
+            })
+        );
+
+        let serialized = shape.to_string();
+        for secret in [
+            "alice@example.com",
+            "Alice Example",
+            "super secret prompt",
+            "item-1",
+        ] {
+            assert!(!serialized.contains(secret), "leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn summarize_json_shape_enforces_depth_and_key_bounds() {
+        let deep = json!({ "a": { "b": { "c": { "d": { "e": "hidden" } } } } });
+        assert_eq!(
+            summarize_json_shape_with_limits(&deep, 0, 2, 40),
+            json!({ "a": { "b": "{...}" } })
+        );
+
+        let wide = json!({ "k1": "a", "k2": "b", "k3": "c", "k4": "d" });
+        assert_eq!(
+            summarize_json_shape_with_limits(&wide, 0, 4, 2),
+            json!({ "k1": "string", "k2": "string", "$truncated_keys": 2 })
+        );
+    }
+
+    #[test]
+    fn safe_webhook_discriminator_rejects_pii_and_free_text() {
+        assert_eq!(
+            safe_webhook_discriminator(Some(&json!("event_callback"))),
+            Some("event_callback")
+        );
+        assert_eq!(
+            safe_webhook_discriminator(Some(&json!("alice@example.com"))),
+            None
+        );
+        assert_eq!(
+            safe_webhook_discriminator(Some(&json!("contains spaces"))),
+            None
+        );
+        assert_eq!(safe_webhook_discriminator(Some(&json!(""))), None);
     }
 
     #[tokio::test]

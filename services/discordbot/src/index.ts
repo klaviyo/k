@@ -5,6 +5,10 @@ import {
   type CodexAppServerToChatStreamOptions,
   type RendererEvent,
 } from "@centaur/rendering";
+import {
+  buildWebhookShapeLog,
+  WEBHOOK_SHAPE_LOG_EVENT,
+} from "@centaur/webhook-observability";
 import { createDiscordAdapter } from "@chat-adapter/discord";
 import { createPostgresState } from "@chat-adapter/state-pg";
 import {
@@ -264,6 +268,14 @@ export function createDiscordbot(options: DiscordbotOptions): Discordbot {
 
   chat.onNewMention(async (thread, message) => {
     if (!isAllowedDiscordMessage(message, options, logger)) return;
+    logger.info(
+      WEBHOOK_SHAPE_LOG_EVENT,
+      buildWebhookShapeLog({
+        eventType: "gateway_message",
+        payload: message.raw,
+        platform: "discord",
+      }),
+    );
     await thread.subscribe();
     await syncThreadMessageToSession(thread, message, {
       executionLimiter,
@@ -275,6 +287,14 @@ export function createDiscordbot(options: DiscordbotOptions): Discordbot {
 
   chat.onSubscribedMessage(async (thread, message) => {
     if (!isAllowedDiscordMessage(message, options, logger)) return;
+    logger.info(
+      WEBHOOK_SHAPE_LOG_EVENT,
+      buildWebhookShapeLog({
+        eventType: "gateway_message",
+        payload: message.raw,
+        platform: "discord",
+      }),
+    );
     await syncThreadMessageToSession(thread, message, {
       executionLimiter,
       mode: message.isMention === true ? "execute" : "append",

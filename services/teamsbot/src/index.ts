@@ -1,4 +1,7 @@
-import { Readable } from 'node:stream';
+import {
+  buildWebhookShapeLog,
+  WEBHOOK_SHAPE_LOG_EVENT,
+} from '@centaur/webhook-observability';
 import { createTeamsAdapter, type TeamsAdapter } from '@chat-adapter/teams';
 import {
   Chat,
@@ -98,7 +101,8 @@ export async function createTeamsbot(options: TeamsbotOptions): Promise<Teamsbot
 
   app.post('/api/messages', async (request, response, next) => {
     try {
-      const webhookResponse = await chat.webhooks.teams(toWebRequest(request), {
+      const { rawBody, webRequest } = await toWebRequestWithBody(request);
+      const webhookResponse = await chat.webhooks.teams(webRequest, {
         waitUntil: (task) => {
           void task.catch((error) => {
             logger.error('teamsbot_webhook_task_failed', {
@@ -107,6 +111,17 @@ export async function createTeamsbot(options: TeamsbotOptions): Promise<Teamsbot
           });
         },
       });
+      if (webhookResponse.ok) {
+        logger.info(
+          WEBHOOK_SHAPE_LOG_EVENT,
+          buildWebhookShapeLog({
+            contentType: request.headers['content-type'],
+            platform: 'teams',
+            rawBody,
+            route: '/api/messages',
+          }),
+        );
+      }
       await writeWebResponse(response, webhookResponse);
     } catch (error) {
       next(error);
@@ -239,7 +254,9 @@ export function createRenderRecoveryScheduler(teamsbot: Pick<TeamsbotService, 'l
   return { schedule };
 }
 
-function toWebRequest(request: ExpressRequest): Request {
+async function toWebRequestWithBody(
+  request: ExpressRequest,
+): Promise<{ rawBody: string; webRequest: Request }> {
   const headers = new Headers();
   for (const [key, value] of Object.entries(request.headers)) {
     if (Array.isArray(value)) {
@@ -254,15 +271,25 @@ function toWebRequest(request: ExpressRequest): Request {
   const host = request.headers.host ?? `localhost`;
   const url = `${protocol}://${host}${request.originalUrl || request.url}`;
   const method = request.method.toUpperCase();
-  const body = method === 'GET' || method === 'HEAD'
-    ? undefined
-    : (Readable.toWeb(request) as unknown as ReadableStream<Uint8Array>);
-  return new Request(url, {
-    method,
-    headers,
-    body,
-    ...(body ? { duplex: 'half' as const } : {}),
-  } as RequestInit & { duplex?: 'half' });
+  if (method === 'GET' || method === 'HEAD') {
+    return {
+      rawBody: '',
+      webRequest: new Request(url, { method, headers }),
+    };
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const bodyBuffer = Buffer.concat(chunks);
+  return {
+    rawBody: bodyBuffer.toString('utf8'),
+    webRequest: new Request(url, {
+      method,
+      headers,
+      body: bodyBuffer,
+    }),
+  };
 }
 
 async function writeWebResponse(response: ExpressResponse, webResponse: Response): Promise<void> {

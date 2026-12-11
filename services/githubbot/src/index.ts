@@ -1,4 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import {
+  buildWebhookShapeLog,
+  WEBHOOK_SHAPE_LOG_EVENT,
+} from "@centaur/webhook-observability";
 import { createGitHubAdapter, type GitHubAdapter } from "@chat-adapter/github";
 import { createPostgresState } from "@chat-adapter/state-pg";
 import {
@@ -194,8 +198,8 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
       eventType === "issue_comment" ||
       eventType === "pull_request_review_comment"
     ) {
+      const rawBody = await c.req.raw.clone().text();
       if (options.watchSignals === true) {
-        const rawBody = await c.req.raw.clone().text();
         if (
           !verifyGithubSignature(
             rawBody,
@@ -208,11 +212,24 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
         const relayError = await relayWatchIfEnabled(rawBody);
         if (relayError) return relayError;
       }
-      return requestContext.run(context, () =>
+      const response = await requestContext.run(context, () =>
         chat.webhooks.github(c.req.raw, {
           waitUntil: (p) => waitUntil(c, p),
         }),
       );
+      if (response.ok) {
+        logger.info(
+          WEBHOOK_SHAPE_LOG_EVENT,
+          buildWebhookShapeLog({
+            contentType: c.req.header("content-type"),
+            eventType,
+            platform: "github",
+            rawBody,
+            route: c.req.path,
+          }),
+        );
+      }
+      return response;
     }
 
     // Every other event is a lifecycle event the adapter ignores (review
@@ -231,6 +248,16 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
     ) {
       return new globalThis.Response("invalid signature", { status: 401 });
     }
+    logger.info(
+      WEBHOOK_SHAPE_LOG_EVENT,
+      buildWebhookShapeLog({
+        contentType: c.req.header("content-type"),
+        eventType,
+        platform: "github",
+        rawBody,
+        route: c.req.path,
+      }),
+    );
     const relayError = await relayWatchIfEnabled(rawBody);
     if (relayError) return relayError;
     const handled = requestContext.run(context, () =>

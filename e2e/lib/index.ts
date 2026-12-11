@@ -648,6 +648,16 @@ export const scheduledTasks = {
       lastError: row.last_error
     }
   },
+  /**
+   * Makes the task due now, as if its next run had arrived. Schedules must
+   * leave an hour between runs, so a test cannot wait for one to come due.
+   */
+  async makeDue(task: ScheduledTask): Promise<ScheduledTask> {
+    await ironControlDb`
+      update scheduled_tasks set next_run_at = date_trunc('minute', now() at time zone 'UTC')
+      where id = ${task.id}`
+    return scheduledTasks.get(task.id)
+  },
   /** Runs the task now, as its author pressing "Run now" in Console. */
   async runNow(task: ScheduledTask): Promise<ScheduledTaskRun> {
     const session = await authorSession(task)

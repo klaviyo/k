@@ -38,7 +38,7 @@ pub const WORKFLOW_NAME: &str = "console_workflow";
 /// Attempts for each workflow run.
 pub const MAX_ATTEMPTS: i32 = 3;
 
-/// Due tasks claimed per pass.
+/// Due tasks read per query. A pass keeps reading batches until none are due.
 const BATCH_SIZE: i64 = 100;
 
 /// How late an occurrence may start after transient failures. Past it, the
@@ -115,24 +115,40 @@ struct Task {
 }
 
 /// Starts every task due at `now`, oldest first.
+///
+/// Due tasks are read [`BATCH_SIZE`] at a time until none are left, so a burst
+/// of tasks due in the same minute starts in one pass rather than one batch
+/// per scheduler tick. Each task is tried once per pass: one that stays due
+/// (a deferred start, or a row another scheduler holds) waits for the next
+/// pass, so a failing start is not retried in a loop.
 pub async fn run_due<S, F>(pool: &PgPool, now: DateTime<Utc>, start: S) -> Result<Vec<Outcome>>
 where
     S: Fn(RunRequest) -> F,
     F: Future<Output = std::result::Result<String, StartError>>,
 {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM scheduled_tasks \
-         WHERE enabled AND next_run_at <= ($1::timestamptz AT TIME ZONE 'UTC') \
-         ORDER BY next_run_at, id LIMIT $2",
-    )
-    .bind(from_chrono(now))
-    .bind(BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
     let mut outcomes = Vec::new();
-    for id in ids {
-        if let Some(outcome) = run_due_task(pool, id, now, &start).await? {
-            outcomes.push(outcome);
+    let mut tried: Vec<i64> = Vec::new();
+    loop {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM scheduled_tasks \
+             WHERE enabled AND next_run_at <= ($1::timestamptz AT TIME ZONE 'UTC') \
+               AND id <> ALL($3) \
+             ORDER BY next_run_at, id LIMIT $2",
+        )
+        .bind(from_chrono(now))
+        .bind(BATCH_SIZE)
+        .bind(&tried)
+        .fetch_all(pool)
+        .await?;
+        let full_batch = ids.len() as i64 == BATCH_SIZE;
+        for id in ids {
+            tried.push(id);
+            if let Some(outcome) = run_due_task(pool, id, now, &start).await? {
+                outcomes.push(outcome);
+            }
+        }
+        if !full_batch {
+            break;
         }
     }
     Ok(outcomes)

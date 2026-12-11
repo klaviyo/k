@@ -47,10 +47,13 @@ test.concurrent('a due task runs on its schedule and posts its answer to Slack',
   const task = await scheduledTasks.create({
     prompt: `Summarize open incidents. ${answer.token}`,
     channel: CHANNEL,
-    cron: '* * * * *'
+    cron: '0 * * * *'
   })
-  // Console computes the first run when the task is saved.
-  const firstRun = task.nextRunAt
+  // Console computes the first run when the task is saved: the next hour.
+  expect(task.nextRunAt).not.toBeNull()
+  expect(task.nextRunAt!.getUTCMinutes()).toBe(0)
+  // Runs are at least an hour apart, so bring this one forward to now.
+  const firstRun = (await scheduledTasks.makeDue(task)).nextRunAt
   expect(firstRun).not.toBeNull()
 
   const ran = await eventually('api-rs to start the scheduled run', 150_000, async () => {
@@ -61,8 +64,9 @@ test.concurrent('a due task runs on its schedule and posts its answer to Slack',
 
   expect(ran.lastError).toBeNull()
   expect(ran.lastEnqueuedAt).toEqual(firstRun)
-  // api-rs advanced the schedule to the following minute.
-  expect(ran.nextRunAt!.getTime() - firstRun!.getTime()).toBe(60_000)
+  // api-rs advanced the schedule to the following hour.
+  expect(ran.nextRunAt!.getTime()).toBeGreaterThan(firstRun!.getTime())
+  expect(ran.nextRunAt!.getUTCMinutes()).toBe(0)
 
   const run = await waitForRun(ran.lastRunId!)
   expect(run.workflow_name).toBe('console_workflow')

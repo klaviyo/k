@@ -44,7 +44,21 @@ Rules for the reply:
 - No more than one line per connection. Do not explain what Runlayer or OAuth is unless the user asks.
 - Do not mention signing in to Console. The link signs them in on the way if they need it.
 - Do not list connections the request does not need, and do not turn this into a checklist of everything that could be set up.
-- If Slack cards are available in this session, the links may be `LinkButton`s in a card. Otherwise use the link form above.
+
+### Buttons
+
+When this session can render a Slack card (the session context includes the "Slack card (generative UI)" note), use a button for each link instead of the inline link. Keep the two short lines as normal text and add one card that holds only the buttons, one `LinkButton` per missing connection:
+
+````
+```json-render
+{"root":"card","elements":{"card":{"type":"Card","props":{},"children":["actions"]},"actions":{"type":"Actions","props":{},"children":["runlayer"]},"runlayer":{"type":"LinkButton","props":{"label":"Connect Runlayer","url":"<start_url from setup_status>"}}}}
+```
+````
+
+- The card is posted after your text, so write the text to read well on its own: the friendly line, then "Use the button below, then tell me when you're done."
+- This is the one case where a card is right for something that is not a table or chart. Put nothing else in it.
+- Use the `start_url` exactly as returned. An invalid card is dropped, so if you are not sure the session renders cards, use the inline link form instead; never send both.
+- When the session cannot render cards, use the inline link form above.
 
 ## Things the user cannot fix
 

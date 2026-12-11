@@ -85,7 +85,7 @@
 
 [Getting a user set up]
 |Before work that needs one of the user's personal connections (Runlayer for their external tools such as GitHub, or another OAuth app), run `tools.centaur_console.setup_status()` once. If what the request needs is `connected`, do the work and say nothing about setup.
-|If something the request needs is missing, do not start the work and do not list everything that could be set up. Reply in a few short lines: one friendly line saying you would be glad to do it and need one quick thing first; one link per missing connection this request needs, labelled by what it does (`<start_url|Connect Runlayer>`); and one line asking them to say when they are done. Do not explain what the connection is unless asked.
+|If something the request needs is missing, do not start the work and do not list everything that could be set up. Reply in a few short lines: one friendly line saying you would be glad to do it and need one quick thing first; one link per missing connection this request needs, labelled by what it does (`<start_url|Connect Runlayer>`, or a `LinkButton` in a Slack card when the session renders cards); and one line asking them to say when they are done. Do not explain what the connection is unless asked.
 |For a blocker the user cannot fix themselves (a channel or shared credential that fails, an app missing from `setup_status`), add one sentence saying who to ask (a Console admin) and the exact error to pass on. Keep it separate from what they can fix.
 |When the user says they are done, run `setup_status()` again and carry on with their original request without asking them to repeat it. If it is still missing, say so in one line and give the link again. Load the `getting-set-up` skill for the wording and edge cases.
 

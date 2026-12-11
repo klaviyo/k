@@ -599,7 +599,7 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 }
 
 async fn provision_user_principal_once(pool: &PgPool, user: &ConsoleUser) -> Result<UserPrincipal> {
-    let mut tx = pool.begin().await?;
+    let mut tx = super::automation::begin_write(pool).await?;
     let principal = provision_principal_in_tx(&mut tx, user).await?;
     tx.commit().await?;
     Ok(principal)

@@ -2953,9 +2953,11 @@ async fn sandbox_permissions_show(
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
     let permissions = match context.principal_id() {
-        Some(principal_id) => db::sandbox_permissions(&pool, principal_id)
-            .await
-            .map_err(internal)?,
+        Some(principal_id) => {
+            db::sandbox_permissions(&pool, principal_id, context.requester_principal_id())
+                .await
+                .map_err(internal)?
+        }
         None => None,
     };
     // A token whose proxy has no principal, or whose principal has no effective

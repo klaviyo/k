@@ -165,6 +165,14 @@ impl SandboxBinding {
             None => decode_oid("prn", &self.claims.sub),
         }
     }
+
+    /// The turn's requester principal, when this request arrived through a
+    /// paired sandbox proxy bound to a requester.
+    pub(crate) fn requester_principal_id(&self) -> Option<i64> {
+        self.proxy
+            .as_ref()
+            .and_then(|proxy| proxy.requester_principal_id)
+    }
 }
 
 /// The historical name of [`SandboxBinding`] used by the area handlers.
@@ -560,6 +568,7 @@ mod tests {
             id: 9,
             name: "sandbox-name".to_owned(),
             principal_id,
+            requester_principal_id: None,
         }
     }
 

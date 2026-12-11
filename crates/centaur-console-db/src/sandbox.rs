@@ -8,6 +8,7 @@ pub struct ConsoleProxy {
     pub id: i64,
     pub name: String,
     pub principal_id: Option<i64>,
+    pub requester_principal_id: Option<i64>,
 }
 
 impl ConsoleProxy {
@@ -23,12 +24,12 @@ pub async fn find_console_proxy(pool: &PgPool, oid: &str) -> Result<Option<Conso
     let Some(id) = decode_oid("prx", oid) else {
         return Ok(None);
     };
-    Ok(
-        sqlx::query_as("SELECT id, name, principal_id FROM proxies WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
+    Ok(sqlx::query_as(
+        "SELECT id, name, principal_id, requester_principal_id FROM proxies WHERE id = $1",
     )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Whether `team_id` belongs to a workspace the Slack bot itself is in. Used

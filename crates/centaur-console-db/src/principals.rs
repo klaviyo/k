@@ -50,6 +50,17 @@ pub async fn find_principal_by_foreign_id(
 /// its proxy is served, before requester credentials and minted tokens.
 /// `None` when the principal does not exist.
 pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option<Config>> {
+    effective_config_for_sandbox(pool, principal_id, None).await
+}
+
+/// The principal's redacted proxy configuration for a live sandbox turn,
+/// including any eligible `always_available` credentials contributed by
+/// `requester_principal_id`. `None` when the principal does not exist.
+pub async fn effective_config_for_sandbox(
+    pool: &PgPool,
+    principal_id: i64,
+    requester_principal_id: Option<i64>,
+) -> Result<Option<Config>> {
     let Some(row) = sqlx::query(
         "SELECT to_jsonb(pr) AS principal, u.id AS console_user_id, u.email AS console_user_email, \
                 COALESCE(( \
@@ -85,7 +96,13 @@ pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option
         slack_history_channel_ids: &slack_history_channel_ids,
         proxy_labels: &Value::Object(Default::default()),
     };
-    build_config(pool, SecretValues::Redacted, &subject, None, None)
-        .await
-        .map(Some)
+    build_config(
+        pool,
+        SecretValues::Redacted,
+        &subject,
+        None,
+        requester_principal_id,
+    )
+    .await
+    .map(Some)
 }

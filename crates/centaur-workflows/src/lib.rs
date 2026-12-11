@@ -2860,9 +2860,7 @@ where
     let ignored = if ignored_lines == 0 {
         String::new()
     } else {
-        format!(
-            "; ignored {ignored_lines} non-protocol stdout line(s), last: {last_ignored_line}"
-        )
+        format!("; ignored {ignored_lines} non-protocol stdout line(s), last: {last_ignored_line}")
     };
     Err(WorkflowRuntimeError::Internal(format!(
         "Python workflow host exited before workflow.result: stderr={stderr}{ignored}"

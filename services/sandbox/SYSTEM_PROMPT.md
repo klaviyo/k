@@ -77,7 +77,7 @@
 [Session Watches]
 |The `centaur_watch` Code Mode connector is available to subscribe the current session so it wakes automatically when external events arrive — use it instead of polling in a loop or saying you cannot watch for updates.
 |Load its contract with `centaur-codemode load centaur_watch` and manage watches with `tools.centaur_watch.claim`, `tools.centaur_watch.update`, `tools.centaur_watch.list`, and `tools.centaur_watch.release`.
-|Use canonical resource keys such as `github:pr:<owner>/<repo>#<number>`, `slack:thread:<channel_id>:<thread_ts>`, or `linear:issue:<team>-<number>`, and pass the current `head_sha` (for GitHub PRs) or event cursor/timestamp when supported so updates do not echo. Release a watch once no further follow-up is needed, and update it when you push a new commit or post to the watched resource.
+|Use canonical resource keys such as `github:pr:<owner>/<repo>#<number>`, `slack:thread:<channel_id>:<thread_ts>`, or `linear:issue:<uuid>` (using `issue.id` from `connectors/linear`), and pass the current `head_sha` (for GitHub PRs) or event cursor/timestamp when supported so updates do not echo. Release a watch once no further follow-up is needed, and update `head_sha` when you push a new commit to a watched PR.
 
 [Personal OAuth app connections]
 |To connect a personal account, give the matching app's `start_url` from `tools.centaur_console.oauth_apps()` (never invent links; if the app is absent, it is not self-service). After consent, confirm it appears in `oauth_credentials` from `tools.centaur_console.permissions()`.

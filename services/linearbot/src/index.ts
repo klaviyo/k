@@ -100,6 +100,7 @@ import {
   stringValue,
   traceLog,
 } from "./utils";
+import { summarizeLinearWebhookShape } from "./webhook-shape";
 
 export type {
   Linearbot,
@@ -287,6 +288,12 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         },
       });
     });
+    if (response.ok) {
+      const shape = summarizeLinearWebhookShape(rawBody);
+      if (shape) {
+        logger.info("linearbot_webhook_shape", shape);
+      }
+    }
     if (awaitHandoff && response.ok) {
       if (sessionEvent) {
         // Index the session under its issue so ordinary comments on the issue

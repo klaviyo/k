@@ -111,6 +111,7 @@ pub(crate) const CUSTOM_OPTIONAL_CONFIG_KEYS: [&str; 2] =
 
 const MERCATOR_ORIGIN: &str = "https://mercator.sh";
 const MERCATOR_SCOPE: &str = "mercator:tools";
+const RUNLAYER_MCP_URL: &str = "https://klaviyo.runlayer.com/mcp";
 
 struct ProviderSpec {
     key: &'static str,
@@ -1332,23 +1333,17 @@ impl Preset {
 
     pub(crate) fn setup_inputs(self) -> Value {
         match self {
-            Self::Mercator => json!([]),
-            Self::Runlayer => json!([{
-                "name": "resource_url",
-                "label": "MCP URL",
-                "type": "url",
-                "placeholder": "https://<tenant>/mcp"
-            }]),
+            Self::Mercator | Self::Runlayer => json!([]),
         }
     }
 
-    pub(crate) fn setup(self, resource_url: Option<&str>) -> Option<PresetSetup> {
+    pub(crate) fn setup(self, _resource_url: Option<&str>) -> Option<PresetSetup> {
         match self {
             Self::Mercator => Some(PresetSetup {
                 provider_config: Map::new(),
                 registration_endpoint: format!("{MERCATOR_ORIGIN}/oauth/register"),
             }),
-            Self::Runlayer => runlayer_setup(resource_url.unwrap_or_default()),
+            Self::Runlayer => runlayer_setup(RUNLAYER_MCP_URL),
         }
     }
 }
@@ -1658,5 +1653,42 @@ mod tests {
             mercator.validate_result(&result).unwrap_err().reason(),
             "missing_scope"
         );
+    }
+
+    #[test]
+    fn runlayer_preset_is_locked_to_klaviyo_mcp_url() {
+        assert_eq!(Preset::Runlayer.setup_inputs(), json!([]));
+
+        for supplied in [
+            None,
+            Some("https://other.runlayer.com/mcp"),
+            Some("not-a-url"),
+        ] {
+            let setup = Preset::Runlayer
+                .setup(supplied)
+                .expect("hardcoded Runlayer MCP URL should always be valid");
+            assert_eq!(
+                setup.registration_endpoint,
+                "https://klaviyo.runlayer.com/api/v1/oauth/register"
+            );
+            assert_eq!(
+                setup.provider_config.get("authorization_endpoint"),
+                Some(&json!(
+                    "https://klaviyo.runlayer.com/api/v1/oauth/authorize"
+                ))
+            );
+            assert_eq!(
+                setup.provider_config.get("token_endpoint"),
+                Some(&json!("https://klaviyo.runlayer.com/api/v1/oauth/token"))
+            );
+            assert_eq!(
+                setup.provider_config.get("revocation_endpoint"),
+                Some(&json!("https://klaviyo.runlayer.com/api/v1/oauth/revoke"))
+            );
+            assert_eq!(
+                setup.provider_config.get("resource"),
+                Some(&json!("https://klaviyo.runlayer.com/mcp"))
+            );
+        }
     }
 }

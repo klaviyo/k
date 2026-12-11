@@ -16,9 +16,9 @@ and tool definitions last only for one CLI invocation.
 
 ## Setup
 
-An administrator opens **Integrations** in Console, enters the tenant's exact
-HTTPS Plugin MCP URL (ending in `/mcp`) on the Runlayer card, and connects.
-The preset registers an OAuth client with the tenant and creates an ordinary
+An administrator opens **Integrations** in Console and clicks **Connect** on
+the Runlayer card (locked to `https://klaviyo.runlayer.com/mcp`).
+The preset registers an OAuth client with Runlayer and creates an ordinary
 `custom` OAuth app with slug `runlayer`:
 
 - `provider_config` holds the tenant's same-origin

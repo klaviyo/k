@@ -14,7 +14,10 @@ export type WatchSignalPayload = InboundWatchSignal<SlackWatchSignalKind>
 
 type WatchMappingOptions = Pick<SlackbotV2Options, 'botSlug' | 'botUserId' | 'ignoredWatchBotUserIds'>
 
-export type WatchEventDeduper = (eventId: string) => boolean
+export type WatchEventDeduper = {
+  /** Claim a Slack event ID, returning a release callback on success or null if already claimed. */
+  claim: (eventId: string) => (() => void) | null
+}
 
 export type WatchRelayConfig = WatchMappingOptions & Pick<
   SlackbotV2Options, 'apiUrl' | 'apiKey' | 'fetch' | 'logger' | 'watchEventDeduper'
@@ -27,18 +30,23 @@ const REPLY_SUBTYPES = new Set(['thread_broadcast', 'file_share', 'bot_message',
 
 /** Claim each Slack event once across the bot instances in this process. */
 export function createWatchEventDeduper(maxEntries = 2_000, ttlMs = 60_000): WatchEventDeduper {
-  const expiresAtById = new Map<string, number>()
-  return eventId => {
-    const now = Date.now()
-    const expiresAt = expiresAtById.get(eventId)
-    if (expiresAt !== undefined && expiresAt > now) return false
-    expiresAtById.delete(eventId)
-    expiresAtById.set(eventId, now + ttlMs)
-    if (expiresAtById.size > maxEntries) {
-      const oldest = expiresAtById.keys().next()
-      if (!oldest.done) expiresAtById.delete(oldest.value)
+  const entriesById = new Map<string, { expiresAt: number }>()
+  return {
+    claim(eventId) {
+      const now = Date.now()
+      const existing = entriesById.get(eventId)
+      if (existing !== undefined && existing.expiresAt > now) return null
+      const entry = { expiresAt: now + ttlMs }
+      entriesById.delete(eventId)
+      entriesById.set(eventId, entry)
+      if (entriesById.size > maxEntries) {
+        const oldest = entriesById.keys().next()
+        if (!oldest.done) entriesById.delete(oldest.value)
+      }
+      return () => {
+        if (entriesById.get(eventId) === entry) entriesById.delete(eventId)
+      }
     }
-    return true
   }
 }
 
@@ -90,18 +98,27 @@ export async function relaySlackWatchSignals(rawBody: string, config: WatchRelay
   const signals = mapSlackWebhookToWatchSignals(payload, config)
   if (signals.length === 0) return 0
   const eventId = stringValue(payload.event_id)
-  if (eventId && config.watchEventDeduper && !config.watchEventDeduper(eventId)) return 0
+  let releaseClaim: (() => void) | null = null
+  if (eventId && config.watchEventDeduper) {
+    releaseClaim = config.watchEventDeduper.claim(eventId)
+    if (!releaseClaim) return 0
+  }
 
-  return postWatchSignals(signals, {
-    apiUrl: config.apiUrl,
-    apiKey: config.apiKey,
-    fetch: config.fetch,
-    timeoutMs: config.timeoutMs,
-    retries: 1,
-    retryDelayMs: config.retryDelayMs,
-    ignoreClientErrors: true,
-    onClientError: ({ status }) => {
-      config.logger?.warn('slackbotv2_watch_signal_relay_rejected', { status, slack_event_id: eventId })
-    }
-  })
+  try {
+    return await postWatchSignals(signals, {
+      apiUrl: config.apiUrl,
+      apiKey: config.apiKey,
+      fetch: config.fetch,
+      timeoutMs: config.timeoutMs,
+      retries: 1,
+      retryDelayMs: config.retryDelayMs,
+      ignoreClientErrors: true,
+      onClientError: ({ status }) => {
+        config.logger?.warn('slackbotv2_watch_signal_relay_rejected', { status, slack_event_id: eventId })
+      }
+    })
+  } catch (error) {
+    releaseClaim?.()
+    throw error
+  }
 }

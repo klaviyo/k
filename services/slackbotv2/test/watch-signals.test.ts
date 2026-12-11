@@ -136,18 +136,25 @@ describe('mapSlackWebhookToWatchSignals', () => {
 })
 
 describe('createWatchEventDeduper', () => {
-  it('expires claims and evicts the oldest entry at capacity', () => {
+  it('expires claims, releases failed claims without evicting newer claims, and evicts the oldest entry at capacity', () => {
     let now = 100
     const clock = spyOn(Date, 'now').mockImplementation(() => now)
     try {
-      const claim = createWatchEventDeduper(2, 60)
-      expect(claim('Ev1')).toBe(true)
-      expect(claim('Ev1')).toBe(false)
-      expect(claim('Ev2')).toBe(true)
-      expect(claim('Ev3')).toBe(true)
-      expect(claim('Ev1')).toBe(true)
+      const deduper = createWatchEventDeduper(2, 60)
+      const releaseEv1 = deduper.claim('Ev1')
+      expect(releaseEv1).not.toBeNull()
+      expect(deduper.claim('Ev1')).toBeNull()
+      releaseEv1!()
+      const reclaimedEv1 = deduper.claim('Ev1')
+      expect(reclaimedEv1).not.toBeNull()
+      // Releasing an older handle must not clear a newer claim.
+      releaseEv1!()
+      expect(deduper.claim('Ev1')).toBeNull()
+      expect(deduper.claim('Ev2')).not.toBeNull()
+      expect(deduper.claim('Ev3')).not.toBeNull()
+      expect(deduper.claim('Ev1')).not.toBeNull()
       now += 60
-      expect(claim('Ev1')).toBe(true)
+      expect(deduper.claim('Ev1')).not.toBeNull()
     } finally {
       clock.mockRestore()
     }
@@ -180,6 +187,25 @@ describe('relaySlackWatchSignals', () => {
       .mockResolvedValueOnce(new Response(null, { status }))
     expect(await relaySlackWatchSignals(JSON.stringify(envelope(message)), { apiUrl: API_URL, fetch })).toBe(1)
     expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('releases the dedupe claim when delivery fails so a later redelivery can recover', async () => {
+    const fetch = mock(async () => new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    const watchEventDeduper = createWatchEventDeduper()
+    const body = JSON.stringify(envelope(message))
+    await expect(relaySlackWatchSignals(body, {
+      apiUrl: API_URL, fetch, watchEventDeduper, retryDelayMs: 0
+    })).rejects.toMatchObject({ name: WatchSignalRelayError.name, status: 503 })
+    expect(await relaySlackWatchSignals(body, {
+      apiUrl: API_URL, fetch, watchEventDeduper, retryDelayMs: 0
+    })).toBe(1)
+    // Subsequent duplicate after success stays suppressed.
+    expect(await relaySlackWatchSignals(body, {
+      apiUrl: API_URL, fetch, watchEventDeduper, retryDelayMs: 0
+    })).toBe(0)
+    expect(fetch).toHaveBeenCalledTimes(3)
   })
 })
 

@@ -56,7 +56,7 @@ guard as on the public host.
 | Console API | `/api/v1/console/*` | `console.*` capability: session cookie, delegated sandbox token, or another credential that holds it | yes | credential-bearing requests only; a cookie-only request is 404 |
 | Bearer API | the rest of `/api/v1/*` | `operator.api`: Console API key whose owner is an active admin | yes | yes |
 | Sandbox API | `/api/v1/sandbox/*` | `sandbox.*` capability from the single sandbox token | yes | yes |
-| api-rs session, sandbox, Slack, workflow, scheduled-task, admin, and webhook routes | `/api/session/*`, `/api/sandboxes/*`, `/api/slack/*`, `/api/workflows/*`, `/api/scheduled-tasks/*`, `/api/admin/*`, `/api/webhooks/*` | the capability each route declares | 404 | yes |
+| api-rs session, sandbox, internal, Slack, workflow, scheduled-task, admin, and webhook routes | `/api/session/*`, `/api/sandboxes/*`, `/api/hands/*`, `/api/internal/*`, `/api/slack/*`, `/api/workflows/*`, `/api/scheduled-tasks/*`, `/api/admin/*`, `/api/webhooks/*` | the capability each route declares | 404 | yes |
 | Health and metrics | `/healthz`, `/readyz`, `/metrics` | none | 404 | yes |
 | MCP server and protected-resource metadata | `/mcp`, `/.well-known/oauth-protected-resource[/mcp]` | MCP auth | 404 | yes |
 | API-client token issuance | `/oauth/token` | API client | 404 | yes |

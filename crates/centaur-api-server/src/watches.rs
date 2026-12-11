@@ -15,9 +15,9 @@ use centaur_session_runtime::{ExecuteSessionInput, SessionRuntime, SessionRuntim
 use centaur_session_sqlx::SessionStoreError;
 use centaur_watch::{
     AllowAllAuthorizer, ClaimWatchInput, DEFAULT_BUSY_DEFER_SECS, DEFAULT_DISPATCH_LEASE_SECS,
-    DEFAULT_FALLBACK_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_ROLE, DispatchPhase, InboundSignal,
-    PatchWatchInput, ResourceAuthorizer, SessionWatch, WatchDispatch, WatchError, WatchStore,
-    format_wake_prompt, format_wake_summary, normalize_resource_key,
+    DEFAULT_MAX_ATTEMPTS, DEFAULT_ROLE, DispatchPhase, InboundSignal, PatchWatchInput,
+    ResourceAuthorizer, SessionWatch, WatchDispatch, WatchError, WatchStore, format_wake_prompt,
+    format_wake_summary, normalize_resource_key,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,8 @@ pub(crate) struct PatchWatchRequest {
     pub(crate) cursor: Option<String>,
     #[serde(default)]
     pub(crate) ttl_seconds: Option<i64>,
+    #[serde(default)]
+    pub(crate) fallback_seconds: Option<i64>,
     #[serde(default)]
     pub(crate) resume: bool,
 }
@@ -278,6 +280,7 @@ pub(crate) async fn patch_session_watch(
                 head_sha: request.head_sha,
                 cursor: request.cursor,
                 ttl_seconds: request.ttl_seconds,
+                fallback_seconds: request.fallback_seconds,
                 resume: request.resume,
             },
         )
@@ -438,9 +441,7 @@ async fn run_watch_dispatch_tick(
         debug!(reaped, "reaped expired or archived session watches");
     }
 
-    let prepared = store
-        .prepare_due_dispatches(PREPARE_BATCH_LIMIT, DEFAULT_FALLBACK_SECS)
-        .await?;
+    let prepared = store.prepare_due_dispatches(PREPARE_BATCH_LIMIT).await?;
     if prepared > 0 {
         debug!(prepared, "prepared due watch dispatches");
     }

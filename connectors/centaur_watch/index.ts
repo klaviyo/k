@@ -42,7 +42,8 @@ export interface SessionWatch {
   pending_kinds: WatchSignalKind[];
   expire_on_dispatch: boolean;
   not_before: string | null;
-  fallback_at: string;
+  fallback_seconds: number | null;
+  fallback_at: string | null;
   expires_at: string;
   created_at: string;
   updated_at: string;
@@ -68,7 +69,7 @@ export interface ClaimWatchArgs {
   cursor?: string;
   /** Lifetime in seconds (60 to 604800; default 86400). */
   ttl_seconds?: number;
-  /** Fallback reconciliation interval in seconds (default 900). */
+  /** Optional periodic fallback check interval in seconds (60 to 86400). Off by default (omit or pass 0 for event-only watches). */
   fallback_seconds?: number;
 }
 
@@ -83,6 +84,8 @@ export interface UpdateWatchArgs {
   cursor?: string;
   /** New TTL in seconds from now. */
   ttl_seconds?: number;
+  /** Optional periodic fallback check interval in seconds (60 to 86400), or 0 to disable fallback checks. */
+  fallback_seconds?: number;
   /** Set true to resume a paused watch. */
   resume?: boolean;
 }
@@ -186,6 +189,7 @@ export async function update(
         ...(args.head_sha !== undefined ? { head_sha: args.head_sha } : {}),
         ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
         ...(args.ttl_seconds !== undefined ? { ttl_seconds: args.ttl_seconds } : {}),
+        ...(args.fallback_seconds !== undefined ? { fallback_seconds: args.fallback_seconds } : {}),
         ...(args.resume !== undefined ? { resume: args.resume } : {}),
       },
     },

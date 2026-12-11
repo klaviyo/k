@@ -23,6 +23,8 @@ mod executor_tests;
 mod files;
 mod pdf;
 mod reload;
+#[cfg(test)]
+mod runlayer_tests;
 mod search;
 mod server;
 mod telemetry;

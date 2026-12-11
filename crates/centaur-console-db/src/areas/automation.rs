@@ -355,7 +355,7 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         cron_expression: cron.to_owned(),
         timezone: DEFAULT_TIMEZONE.to_owned(),
         schedule_preset: schedule_preset_for(Some(cron)),
-        schedule_label: schedule_label(Some(cron)),
+        schedule_label: schedule_label(Some(cron), Some(DEFAULT_TIMEZONE)),
         custom_days,
         custom_time,
         enabled: true,
@@ -503,7 +503,7 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             delivery_channel: task.delivery_channel.clone(),
             cron_expression: task.cron_expression.clone(),
             timezone: task.timezone.clone(),
-            schedule_label: schedule_label(task.cron_expression.as_deref()),
+            schedule_label: task.schedule_label(),
             enabled: task.enabled,
             harness: task.harness.clone(),
             model: task.model.clone(),
@@ -557,18 +557,39 @@ pub fn schedule_preset_for(cron_expression: Option<&str>) -> &'static str {
         .map_or("custom", |(preset, _)| preset)
 }
 
-/// The human label of a stored cron expression.
-pub fn schedule_label(cron_expression: Option<&str>) -> String {
+/// The human label of a stored cron expression, naming the timezone the
+/// schedule is read in.
+pub fn schedule_label(cron_expression: Option<&str>, timezone: Option<&str>) -> String {
     let Some(cron) = cron_expression.filter(|cron| !cron.is_empty()) else {
         return "Manual only".to_owned();
     };
+    let zone = timezone_label(timezone);
     match schedule_preset_for(Some(cron)) {
-        "daily" => "Daily at 9:00 PT".to_owned(),
-        "weekdays" => "Weekdays at 9:00 PT".to_owned(),
-        "mondays" => "Mondays at 9:00 PT".to_owned(),
-        "fridays" => "Fridays at 9:00 PT".to_owned(),
-        _ => custom_schedule_label(cron).unwrap_or_else(|| cron.to_owned()),
+        "daily" => format!("Daily at 9:00 {zone}"),
+        "weekdays" => format!("Weekdays at 9:00 {zone}"),
+        "mondays" => format!("Mondays at 9:00 {zone}"),
+        "fridays" => format!("Fridays at 9:00 {zone}"),
+        _ => custom_schedule_label(cron, &zone).unwrap_or_else(|| cron.to_owned()),
     }
+}
+
+/// How a label names a task's timezone: the short name of the common US zones
+/// and UTC, and the IANA name of any other. A task without one uses
+/// [`DEFAULT_TIMEZONE`].
+fn timezone_label(timezone: Option<&str>) -> String {
+    let timezone = timezone
+        .map(str::trim)
+        .filter(|timezone| !timezone.is_empty())
+        .unwrap_or(DEFAULT_TIMEZONE);
+    match timezone {
+        "America/Los_Angeles" => "PT",
+        "America/Denver" => "MT",
+        "America/Chicago" => "CT",
+        "America/New_York" => "ET",
+        "UTC" | "Etc/UTC" => "UTC",
+        other => other,
+    }
+    .to_owned()
 }
 
 /// The days (as Console stores them) and the time of day a weekly cron
@@ -642,7 +663,7 @@ fn day_value(day: u8) -> String {
 }
 
 /// The custom label, e.g. "Mon, Wed at 2:30 PM PT".
-fn custom_schedule_label(cron: &str) -> Option<String> {
+fn custom_schedule_label(cron: &str, zone: &str) -> Option<String> {
     let (days, time) = simple_weekly(cron)?;
     let labels = CUSTOM_SCHEDULE_DAYS
         .iter()
@@ -659,7 +680,7 @@ fn custom_schedule_label(cron: &str) -> Option<String> {
         hour => hour,
     };
     Some(format!(
-        "{labels} at {display_hour}:{minute:02} {meridiem} PT"
+        "{labels} at {display_hour}:{minute:02} {meridiem} {zone}"
     ))
 }
 
@@ -689,7 +710,7 @@ impl ScheduledTask {
 
     /// The human label of this task's expression.
     pub fn schedule_label(&self) -> String {
-        schedule_label(self.cron_expression.as_deref())
+        schedule_label(self.cron_expression.as_deref(), self.timezone.as_deref())
     }
 }
 
@@ -3898,6 +3919,43 @@ mod tests {
 
     use super::*;
     use crate::validation::ValidateFields;
+
+    #[test]
+    fn schedule_labels_name_the_tasks_timezone() {
+        // No timezone, or the default, reads as Pacific Time.
+        assert_eq!(schedule_label(Some("0 9 * * *"), None), "Daily at 9:00 PT");
+        assert_eq!(
+            schedule_label(Some("0 9 * * 1-5"), Some("America/Los_Angeles")),
+            "Weekdays at 9:00 PT"
+        );
+        // A preset and a custom schedule both name the task's own timezone.
+        assert_eq!(
+            schedule_label(Some("0 9 * * 1-5"), Some("America/New_York")),
+            "Weekdays at 9:00 ET"
+        );
+        assert_eq!(
+            schedule_label(Some("30 14 * * 1,3"), Some("America/Chicago")),
+            "Mon, Wed at 2:30 PM CT"
+        );
+        assert_eq!(
+            schedule_label(Some("0 9 * * 1"), Some(" UTC ")),
+            "Mondays at 9:00 UTC"
+        );
+        // A timezone without a short name is shown by its IANA name.
+        assert_eq!(
+            schedule_label(Some("0 9 * * 5"), Some("Europe/London")),
+            "Fridays at 9:00 Europe/London"
+        );
+        // Labels with no time of day are unchanged.
+        assert_eq!(
+            schedule_label(None, Some("America/New_York")),
+            "Manual only"
+        );
+        assert_eq!(
+            schedule_label(Some("0 9 1 * *"), Some("America/New_York")),
+            "0 9 1 * *"
+        );
+    }
 
     #[test]
     fn workflow_schedule_labels_read_the_tagged_kind() {

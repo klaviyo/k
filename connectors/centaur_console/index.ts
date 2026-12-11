@@ -403,6 +403,55 @@ export async function oauth_apps(
   return { apps: dataArray(await request(ctx, OAUTH_APPS_PATH, { label: sandbox }), sandbox) };
 }
 
+/** A personal account the current user can connect, and whether they have. */
+export interface SetupConnection {
+  slug: string;
+  provider: string;
+  description?: string | null;
+  /**
+   * `connected` when usable, `reconnect` when the stored login stopped working, `not_connected`
+   * when the user has never connected it.
+   */
+  state: "connected" | "reconnect" | "not_connected";
+  /** Console URL the user opens to connect or reconnect. It signs them in to Console first if needed. */
+  start_url: string;
+}
+
+/**
+ * What the current user still has to connect before this sandbox can act for them, in one call.
+ * `connections` lists every self-service OAuth app with its `state`; `missing` is the subset that
+ * is not `connected`, each with the `start_url` the user opens to fix it; `ready` is true when
+ * nothing is missing. Run it before work that needs a personal connection (for example Runlayer
+ * for the user's GitHub), and again after the user says they have connected. Only apps a user
+ * can connect themselves are listed: a blocker that is not in `connections` (a shared or channel
+ * credential, a missing app) needs a Console admin.
+ */
+export async function setup_status(
+  args: Record<string, never>,
+  ctx: Ctx,
+): Promise<{ ready: boolean; connections: SetupConnection[]; missing: SetupConnection[] }> {
+  const [appsPayload, permissionsPayload] = await Promise.all([
+    request(ctx, OAUTH_APPS_PATH, { label: sandbox }),
+    request(ctx, PERMISSIONS_PATH, { label: sandbox }),
+  ]);
+  const apps: OAuthApp[] = dataArray(appsPayload, sandbox);
+  const held: OAuthCredential[] = dataObject(permissionsPayload, sandbox).oauth_credentials ?? [];
+  const connections = apps.map((app): SetupConnection => {
+    const credentials = held.filter((credential) => credential.slug === app.slug);
+    // A credential that was just connected reports `bootstrapping` until its first refresh.
+    const usable = credentials.some((credential) => credential.status !== "dead");
+    return {
+      slug: app.slug,
+      provider: app.provider,
+      description: app.description ?? null,
+      state: usable ? "connected" : credentials.length > 0 ? "reconnect" : "not_connected",
+      start_url: app.start_url,
+    };
+  });
+  const missing = connections.filter((connection) => connection.state !== "connected");
+  return { ready: missing.length === 0, connections, missing };
+}
+
 /**
  * Scheduled tasks the caller owns: the current Console user's, or the current Slack channel's in a
  * channel thread. Each task carries its prompt, delivery destination, cron expression, timezone,

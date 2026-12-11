@@ -155,6 +155,7 @@ export type LinearbotOptions = {
   state?: StateAdapter;
   stateKeyPrefix?: string;
   userName?: string;
+  watchSignals?: boolean;
 };
 
 export type Linearbot = {

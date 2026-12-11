@@ -473,7 +473,7 @@ const ISSUE_UPDATE_MUTATION = `
     issueUpdate(id: $id, input: $input) {
       success
       issue {
-        id identifier title dueDate
+        id identifier title dueDate updatedAt
         state { name }
         project { id name }
         projectMilestone { id name targetDate }

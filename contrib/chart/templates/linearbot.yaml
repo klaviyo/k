@@ -99,6 +99,8 @@ spec:
             # Run turns in the agent session view (true) or the comment thread.
             - name: LINEARBOT_AGENT_SESSIONS
               value: {{ .Values.linearbot.agentSessions | toString | quote }}
+            - name: LINEARBOT_WATCH_SIGNALS
+              value: {{ .Values.linearbot.watchSignals | toString | quote }}
 {{- if .Values.codex.customProviders }}
             - name: CODEX_CUSTOM_PROVIDERS
               value: {{ .Values.codex.customProviders | toJson | quote }}

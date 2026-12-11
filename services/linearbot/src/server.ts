@@ -98,6 +98,7 @@ const options: LinearbotOptions = {
   postgresUrl,
   stateKeyPrefix: optionalEnv("LINEARBOT_STATE_KEY_PREFIX"),
   userName: stringEnv("LINEARBOT_USER_NAME", "centaur"),
+  watchSignals: boolEnv("LINEARBOT_WATCH_SIGNALS", false),
   logger: consoleLogger,
 };
 
@@ -108,6 +109,7 @@ log("info", "linearbot_started", {
   port: server.port,
   api_url: apiUrl,
   agent_sessions: agentSessions.enabled,
+  watch_signals_enabled: options.watchSignals,
   linear_auth: linearClientCredentials
     ? "client_credentials"
     : linearAccessToken
@@ -140,6 +142,14 @@ function requiredEnv(name: string): string {
 
 function stringEnv(name: string, fallback: string): string {
   return optionalEnv(name) ?? fallback;
+}
+
+function boolEnv(name: string, fallback: boolean): boolean {
+  const value = optionalEnv(name)?.toLowerCase();
+  if (value === undefined) return fallback;
+  if (["false", "0", "no", "off"].includes(value)) return false;
+  if (["true", "1", "yes", "on"].includes(value)) return true;
+  return fallback;
 }
 
 function numberEnv(name: string, fallback: number): number {

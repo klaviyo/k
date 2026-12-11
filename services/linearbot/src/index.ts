@@ -100,6 +100,7 @@ import {
   stringValue,
   traceLog,
 } from "./utils";
+import { relayLinearWatchSignals } from "./watch-signals";
 
 export type {
   Linearbot,
@@ -181,6 +182,8 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     };
     installLinearTokenRefresh(adapter.linearClient.client, tokenSource, logger);
   }
+  const adapter = linear as unknown as LinearSessionCapableAdapter;
+  const watchSignalsEnabled = options.watchSignals === true;
   const state = options.state ?? createDefaultState(options, logger);
   const sessionTurns = new SessionTurns(state, logger);
   const chat = new Chat<{ linear: typeof linear }, LinearbotThreadState>({
@@ -255,6 +258,11 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
   const app = new Hono();
   app.get("/health", (c) => c.json({ ok: true, service: "linearbot" }));
   const handleLinearWebhook = async (c: Context) => {
+    if (!c.req.header("linear-signature")) {
+      return new globalThis.Response("missing Linear signature", {
+        status: 401,
+      });
+    }
     const rawBody = await c.req.raw.clone().text();
     await ensureChatInitialized();
     if (tokenSource && !chatInitialized) {
@@ -287,7 +295,18 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         },
       });
     });
-    if (awaitHandoff && response.ok) {
+    if (!response.ok) return response;
+
+    let botUserId: string | undefined;
+    if (awaitHandoff || watchSignalsEnabled) {
+      try {
+        botUserId = adapter.botUserId;
+      } catch {
+        botUserId = undefined;
+      }
+    }
+    let originThreadKey: string | undefined;
+    if (awaitHandoff) {
       if (sessionEvent) {
         // Index the session under its issue so ordinary comments on the issue
         // can find it (routeIssueCommentToSession). Only here, after
@@ -300,15 +319,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         );
       }
       // Centaur-forward model: respond to mentions (Comment webhook) and
-      // assignments (Issue webhook) — thread = sandbox. The bot's user id is
-      // read here, after chat.webhooks.linear initialized the adapter.
-      let botUserId: string | undefined;
-      try {
-        botUserId = (linear as unknown as LinearSessionCapableAdapter)
-          .botUserId;
-      } catch {
-        botUserId = undefined;
-      }
+      // assignments (Issue webhook) — thread = sandbox.
       const handlerInput: ThreadHandlerInput = {
         botDisplayName,
         botProfileHandle,
@@ -328,7 +339,6 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         requestContext.run(context, () =>
           handleIssueAssignment(rawBody, handlerInput),
         );
-      if (handled) handoffTasks.push(handled);
       // The person pressed stop in the agent session.
       if (sessionEvent?.stop) {
         handoffTasks.push(
@@ -342,19 +352,37 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         );
       }
       try {
-        await Promise.all(handoffTasks);
+        const [threadKey] = await Promise.all([handled, ...handoffTasks]);
+        originThreadKey = threadKey ?? undefined;
       } catch (error) {
         if (isRetryableSessionApiError(error))
           context.retryableErrors.push(error);
       }
-      if (context.retryableErrors.length > 0) {
-        traceLog(options, "linearbot_webhook_retry_requested", undefined, {
-          error: errorMessage(context.retryableErrors[0]),
-        });
-        return new globalThis.Response("temporary upstream unavailable", {
-          status: 503,
-        });
-      }
+    }
+    if (context.retryableErrors.length > 0) {
+      traceLog(options, "linearbot_webhook_retry_requested", undefined, {
+        error: errorMessage(context.retryableErrors[0]),
+      });
+      return new globalThis.Response("temporary upstream unavailable", {
+        status: 503,
+      });
+    }
+    if (watchSignalsEnabled) {
+      waitUntil(
+        c,
+        relayLinearWatchSignals(rawBody, {
+          apiUrl: options.apiUrl,
+          apiKey: options.apiKey,
+          botUserId,
+          fetch: options.fetch,
+          logger,
+          originThreadKey,
+        }).catch((error) => {
+          logger.warn("linearbot_watch_signal_relay_failed", {
+            error: errorMessage(error),
+          });
+        }),
+      );
     }
     return new globalThis.Response(await response.text(), {
       headers: response.headers,
@@ -809,14 +837,15 @@ async function routeIssueCommentToSession(
   event: IssueCommentEvent,
   rootCommentId: string,
   input: ThreadHandlerInput,
-): Promise<void> {
+): Promise<string | undefined> {
   const { chat, options } = input;
   const issueState =
     (await chat.thread(`linear:${event.issueId}`).state) ?? {};
   const sessions = issueState.issueSessions ?? [];
   // A comment in a session's own comment thread arrives as that session's
   // `prompted` event.
-  if (sessions.some((s) => s.rootCommentId === rootCommentId)) return;
+  const source = sessions.find((s) => s.rootCommentId === rootCommentId);
+  if (source) return source.threadKey;
   const target = sessions.at(-1);
   if (!target) return;
   const threadKey = target.threadKey;
@@ -834,7 +863,7 @@ async function routeIssueCommentToSession(
     traceLog(options, "linearbot_followup_duplicate_skipped", trace, {
       comment_id: event.commentId,
     });
-    return;
+    return threadKey;
   }
   const serialized = await serializeMessage(
     issueCommentMessage(event, threadKey),
@@ -873,6 +902,7 @@ async function routeIssueCommentToSession(
       comment_id: event.commentId,
     });
   }
+  return threadKey;
 }
 
 /**
@@ -958,7 +988,7 @@ async function stopSessionTurn(
 function handleCommentMention(
   rawBody: string,
   input: ThreadHandlerInput,
-): Promise<void> | null {
+): Promise<string> | null {
   // Agent-session model: Linear opens an agent session for every mention, and
   // that session runs the turn (handleSessionMessage).
   if (input.options.agentSessions) return null;
@@ -998,7 +1028,7 @@ function handleCommentMention(
       traceLog(options, "linearbot_comment_duplicate_skipped", trace, {
         comment_id: event.commentId,
       });
-      return;
+      return threadKey;
     }
     // Claim before the background run so a redelivery never double-replies.
     await thread.setState({
@@ -1035,6 +1065,7 @@ function handleCommentMention(
         trace,
       }),
     );
+    return threadKey;
   })();
 }
 
@@ -1050,7 +1081,7 @@ function handleCommentMention(
 function handleThreadFollowup(
   rawBody: string,
   input: ThreadHandlerInput,
-): Promise<void> | null {
+): Promise<string | undefined> | null {
   const event = parseIssueCommentWebhook(rawBody);
   if (!event) return null;
   // Mentions are answered by handleCommentMention; only ingest the rest here.
@@ -1095,8 +1126,7 @@ function handleThreadFollowup(
       (threadState.repliedCommentIds ?? []).length > 0;
     if (!isActiveThread) {
       if (options.agentSessions) {
-        await routeIssueCommentToSession(event, rootCommentId, input);
-        return;
+        return routeIssueCommentToSession(event, rootCommentId, input);
       }
       traceLog(options, "linearbot_followup_inactive_thread_skipped", trace, {
         comment_id: event.commentId,
@@ -1107,7 +1137,7 @@ function handleThreadFollowup(
       traceLog(options, "linearbot_followup_duplicate_skipped", trace, {
         comment_id: event.commentId,
       });
-      return;
+      return threadKey;
     }
     // Claim before the background append so a redelivery never double-appends.
     await thread.setState({
@@ -1122,6 +1152,7 @@ function handleThreadFollowup(
     backgroundWaitUntil(
       appendThreadFollowup({ options, serialized, threadKey, trace }),
     );
+    return threadKey;
   })();
 }
 
@@ -1171,7 +1202,7 @@ async function appendThreadFollowup(input: {
 function handleIssueAssignment(
   rawBody: string,
   input: ThreadHandlerInput,
-): Promise<void> | null {
+): Promise<string> | null {
   // Agent-session model: Linear opens an agent session for every delegation,
   // and that session runs the turn (handleSessionMessage).
   if (input.options.agentSessions) return null;
@@ -1198,7 +1229,7 @@ function handleIssueAssignment(
       traceLog(options, "linearbot_assignment_duplicate_skipped", trace, {
         issue_id: event.issueId,
       });
-      return;
+      return threadKey;
     }
     await thread.setState({ lastAssignmentTrigger: event.updatedAt });
     const client = (thread.adapter as unknown as LinearSessionCapableAdapter)
@@ -1220,6 +1251,7 @@ function handleIssueAssignment(
         trace,
       }),
     );
+    return threadKey;
   })();
 }
 

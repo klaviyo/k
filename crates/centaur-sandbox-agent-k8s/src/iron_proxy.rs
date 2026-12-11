@@ -922,6 +922,11 @@ impl AgentSandboxBackend {
                 .get(id.as_str())
                 .await
                 .map_err(|err| map_kube_error("get sandbox for proxy principal check", err))?;
+            if sandbox_observability_enabled(&sandbox) {
+                // The claim labels only the live proxy pod, so a pod the
+                // Deployment created since then is missing the label.
+                self.relabel_iron_proxy_pods_for_observability(id).await?;
+            }
             let annotations = sandbox.metadata.annotations.as_ref();
             let binding_changed =
                 !proxy_binding_matches(annotations, principal_id, requester_principal_id, labels);
@@ -1325,8 +1330,7 @@ impl AgentSandboxBackend {
             // The Deployment exists and owns recovery (e.g. a node drain just
             // evicted its pod). Wait for a replacement pod to become ready
             // instead of tearing down and recreating the Deployment, while
-            // avoiding blocking when a pod is already ready (e.g. during an
-            // observability label rollout on a warm claim).
+            // avoiding blocking when a pod is already ready.
             self.wait_until_proxy_running(id).await?;
         }
         Ok(true)
@@ -1334,9 +1338,15 @@ impl AgentSandboxBackend {
 
     /// Label a running sandbox's proxy Deployment and pods for observability.
     /// Patching the live pod applies the observability egress policy
-    /// immediately; patching the Deployment's pod template ensures replacement
-    /// pods after a node drain keep the label too. Missing resources are left
-    /// to proxy repair, which rebuilds them from the sandbox's recorded label.
+    /// immediately. The Deployment's pod template is deliberately left alone:
+    /// a template change rolls the Deployment, and replacing the proxy pod
+    /// under a just-claimed sandbox strands the harness's kept-alive upstream
+    /// connections on the old pod (observed as a multi-minute stall on the
+    /// next LLM call). A pod the Deployment creates later (e.g. after a node
+    /// drain) therefore starts unlabeled;
+    /// `relabel_iron_proxy_pods_for_observability` labels it on the next use
+    /// from the sandbox's recorded label. Missing resources are left to proxy
+    /// repair, which rebuilds them from that same record.
     pub(crate) async fn label_iron_proxy_for_observability(
         &self,
         id: &SandboxId,
@@ -1345,17 +1355,13 @@ impl AgentSandboxBackend {
             return Ok(());
         }
         let deployment_name = iron_proxy_deployment_name(id);
-        let deployment_patch = Patch::Merge(json!({
-            "metadata": { "labels": { OBSERVABILITY_ENABLED_LABEL: "true" } },
-            "spec": {
-                "template": {
-                    "metadata": { "labels": { OBSERVABILITY_ENABLED_LABEL: "true" } },
-                },
-            },
-        }));
         match self
             .deployments()
-            .patch(&deployment_name, &PatchParams::default(), &deployment_patch)
+            .patch(
+                &deployment_name,
+                &PatchParams::default(),
+                &Patch::Merge(observability_deployment_label_patch()),
+            )
             .await
         {
             Ok(_) => {}
@@ -1367,10 +1373,21 @@ impl AgentSandboxBackend {
                 ));
             }
         }
-        let params = ListParams::default().labels(&format!(
-            "{IRON_PROXY_LABEL}=true,{SANDBOX_ID_LABEL}={}",
-            id.as_str()
-        ));
+        self.relabel_iron_proxy_pods_for_observability(id).await
+    }
+
+    /// Label the sandbox's proxy pods that do not carry the observability
+    /// label yet. Idempotent and cheap when every pod is already labeled (one
+    /// list, no writes), so reuse can call it on every turn to cover a pod the
+    /// Deployment replaced since the claim.
+    pub(crate) async fn relabel_iron_proxy_pods_for_observability(
+        &self,
+        id: &SandboxId,
+    ) -> SandboxResult<()> {
+        if self.config.iron_proxy.is_none() {
+            return Ok(());
+        }
+        let params = ListParams::default().labels(&unlabeled_observability_proxy_selector(id));
         let pods = self
             .pods()
             .list(&params)
@@ -1824,8 +1841,7 @@ fn build_iron_proxy_deployment(
         ),
         spec: DeploymentSpec {
             replicas: Some(1),
-            // Keep no stale ReplicaSets around if the template is ever patched
-            // (for example when enabling observability on a warm sandbox).
+            // Keep no stale ReplicaSets around if the template is ever patched.
             revision_history_limit: Some(0),
             selector: label_selector(selector_labels),
             template: PodTemplateSpec {
@@ -2734,6 +2750,22 @@ fn sandbox_labels(id: &SandboxId) -> BTreeMap<String, String> {
     ])
 }
 
+/// Deployment patch that records observability on a running proxy. It must not
+/// touch `spec.template`: any pod template change rolls the Deployment.
+fn observability_deployment_label_patch() -> Value {
+    json!({
+        "metadata": { "labels": { OBSERVABILITY_ENABLED_LABEL: "true" } },
+    })
+}
+
+/// Selects the sandbox's proxy pods that are missing the observability label.
+fn unlabeled_observability_proxy_selector(id: &SandboxId) -> String {
+    format!(
+        "{IRON_PROXY_LABEL}=true,{SANDBOX_ID_LABEL}={},{OBSERVABILITY_ENABLED_LABEL}!=true",
+        id.as_str()
+    )
+}
+
 fn iron_proxy_labels(id: &SandboxId, observability_enabled: bool) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::from([
         (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_VALUE.to_owned()),
@@ -2827,6 +2859,30 @@ mod tests {
         assert!(proxy.get("upstream_deny_cidrs").is_none());
         assert!(sandbox.get("host_key").is_some());
         assert!(!sandbox.to_string().contains("control_plane"));
+    }
+
+    /// Granting observability on a claim must not roll the proxy Deployment:
+    /// a pod template change replaces the pod under the running harness.
+    #[test]
+    fn observability_deployment_patch_leaves_pod_template_untouched() {
+        let patch = observability_deployment_label_patch();
+        assert_eq!(
+            patch["metadata"]["labels"][OBSERVABILITY_ENABLED_LABEL],
+            json!("true")
+        );
+        assert!(patch.get("spec").is_none());
+    }
+
+    #[test]
+    fn unlabeled_observability_selector_targets_only_this_sandboxes_unlabeled_proxies() {
+        let id = SandboxId::new("asbx-test");
+        assert_eq!(
+            unlabeled_observability_proxy_selector(&id),
+            format!(
+                "{IRON_PROXY_LABEL}=true,{SANDBOX_ID_LABEL}=asbx-test,\
+                 {OBSERVABILITY_ENABLED_LABEL}!=true"
+            )
+        );
     }
 
     fn resolved_with_observability(observability_enabled: bool) -> ResolvedIronProxy {

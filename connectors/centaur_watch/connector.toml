@@ -1,1 +1,1 @@
-description = "Session watches: subscribe a session to wake on GitHub PR CI, review, comment, or close signals, update tracked head_sha, list active watches, and release watches"
+description = "Session watches: monitor and subscribe a session to wake automatically on external events (GitHub PR CI/reviews/comments/close, Slack threads, Linear issues), update tracked head_sha or cursors, list active watches, and release watches"

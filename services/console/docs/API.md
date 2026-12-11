@@ -2000,7 +2000,7 @@ Console-only actions:
 | ------ | ---- | ----- |
 | `GET`  | `/api/v1/console/oauth_apps/:id/credentials` | The broker credentials the app minted, oldest first. `labels[k]=v` and pagination optional. Each row has `id`, `foreign_id`, `name`, `status`, `provider_email`, `external_user_key`, and `created_at`; token material is never included. `404` if the app is missing. |
 | `GET`  | `/api/v1/console/oauth_apps/:id/provider_details` | Provider-specific details for a shared app's connected account (its oldest credential). Returns `data: { provider, credential, details }`, where `credential` is `null` for personal apps or when nothing is connected, else `{ id, provider_subject, static_secret_id }` (`static_secret_id` is the wrapping static secret, or `null`). `details` is fetched live from the provider (2-second timeouts) only while the credential is live with an unexpired access token, which is never refreshed for this. Only `mercator` returns details (`{ claimed, ... }`); any provider failure yields `{}`. |
-| `POST` | `/api/v1/console/oauth_apps/presets/:provider` | Set up a preset (a provider preset such as `mercator`, or the standalone `runlayer` preset). If no app has the preset's slug, registers an OAuth client with the provider (RFC 7591) and creates the app. A preset with `inputs` (see [Integrations](#integrations)) reads them from `data`; `runlayer` takes `data: { resource_url }`, the tenant's exact `https://…/mcp` URL, and creates an owner-only, always-available `custom` app with the tenant's `/api/v1/oauth/{authorize,token,revoke}` endpoints. Returns `200` with `data: { id, slug, start_url }`; send the admin to `start_url` to connect the account. `404` for an unknown preset, `422` when a required input is missing or invalid, `409` when an existing app with the preset's slug has a different provider, shared or owner-only mode, or is disabled, and `502` when registration fails (no app is created). |
+| `POST` | `/api/v1/console/oauth_apps/presets/:provider` | Set up a preset (a provider preset such as `mercator`, or the standalone `runlayer` preset). If no app has the preset's slug, registers an OAuth client with the provider (RFC 7591) and creates the app. A preset with `inputs` (see [Integrations](#integrations)) reads them from `data`; `runlayer` requires no inputs (it is locked to `https://klaviyo.runlayer.com/mcp`) and creates an owner-only, always-available `custom` app with its `/api/v1/oauth/{authorize,token,revoke}` endpoints. Returns `200` with `data: { id, slug, start_url }`; send the admin to `start_url` to connect the account. `404` for an unknown preset, `422` when a required input is missing or invalid, `409` when an existing app with the preset's slug has a different provider, shared or owner-only mode, or is disabled, and `502` when registration fails (no app is created). |
 
 #### OAuth providers
 
@@ -2036,8 +2036,7 @@ Console-only actions:
     ],
     "presets": [
       { "provider": "mercator", "display_name": "Mercator", "description": "Shared with your agents.", "inputs": [] },
-      { "provider": "runlayer", "display_name": "Runlayer", "description": "Your Runlayer tools and permissions.",
-        "inputs": [{ "name": "resource_url", "label": "MCP URL", "type": "url", "placeholder": "https://<tenant>/mcp" }] }
+      { "provider": "runlayer", "display_name": "Runlayer", "description": "Your Runlayer tools and permissions.", "inputs": [] }
     ],
     "ssh_key": { "configured": false }
   }

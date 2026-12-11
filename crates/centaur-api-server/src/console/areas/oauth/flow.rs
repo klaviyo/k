@@ -343,7 +343,9 @@ async fn exchange_code(
         ("code".to_owned(), code.to_owned()),
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
     ];
-    let mut headers: Vec<(String, String)> = Vec::new();
+    // GitHub's token endpoint answers form-encoded unless asked for JSON.
+    let mut headers: Vec<(String, String)> =
+        vec![("Accept".to_owned(), "application/json".to_owned())];
     match provider.token_endpoint_auth_method() {
         "client_secret_basic" => {
             let Some(secret) = client_secret.filter(|value| !value.is_empty()) else {
@@ -1234,6 +1236,79 @@ mod tests {
             ),
             vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
         );
+    }
+
+    /// GitHub's token endpoint answers form-encoded unless the request asks
+    /// for JSON, so the exchange must send `Accept: application/json`.
+    #[tokio::test]
+    async fn code_exchange_asks_the_token_endpoint_for_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 8192];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+            let (content_type, body) = if request.contains("accept: application/json") {
+                (
+                    "application/json",
+                    r#"{"access_token":"token","refresh_token":"refresh"}"#,
+                )
+            } else {
+                (
+                    "application/x-www-form-urlencoded",
+                    "access_token=token&refresh_token=refresh&token_type=bearer",
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let mut provider_config = Map::new();
+        provider_config.insert(
+            "token_endpoint".to_owned(),
+            json!(format!("http://{address}/token")),
+        );
+        let now = centaur_console_db::timestamp::now();
+        let app = DbOauthApp {
+            id: 1,
+            slug: "example".to_owned(),
+            description: None,
+            labels: Map::new(),
+            provider: "custom".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: None,
+            allowed_scopes: Vec::new(),
+            provider_config,
+            enabled: true,
+            always_available: false,
+            shared: false,
+            owner_only: true,
+            created_by_id: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let provider = Provider::from_app(&app).unwrap();
+
+        let result = exchange_code(
+            &provider,
+            &app,
+            "code",
+            "",
+            "https://console.example.test/oauth/example/callback",
+            Some("secret"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.access_token, "token");
+        server.await.unwrap();
     }
 
     #[test]

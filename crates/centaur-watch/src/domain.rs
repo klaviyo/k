@@ -15,8 +15,12 @@ pub const DEFAULT_TTL_SECS: i64 = 24 * 60 * 60;
 pub const MIN_TTL_SECS: i64 = 60;
 /// Maximum allowed watch TTL (7 days).
 pub const MAX_TTL_SECS: i64 = 7 * 24 * 60 * 60;
-/// Default fallback reconciliation interval (15 minutes).
-pub const DEFAULT_FALLBACK_SECS: i64 = 15 * 60;
+/// Default fallback reconciliation interval (0 = disabled; event-only by default).
+pub const DEFAULT_FALLBACK_SECS: i64 = 0;
+/// Minimum allowed periodic fallback interval when explicitly enabled (1 minute).
+pub const MIN_FALLBACK_SECS: i64 = 60;
+/// Maximum allowed periodic fallback interval when explicitly enabled (24 hours).
+pub const MAX_FALLBACK_SECS: i64 = 24 * 60 * 60;
 /// Maximum allowed coalescing debounce window for an inbound signal (5 minutes).
 pub const MAX_DEBOUNCE_SECS: i64 = 300;
 /// Default worker lease duration while preparing/submitting a dispatch (60 seconds).
@@ -42,6 +46,8 @@ pub enum WatchError {
     InvalidSignal(String),
     #[error("invalid ttl_seconds: {0}")]
     InvalidTtl(String),
+    #[error("invalid fallback_seconds: {0}")]
+    InvalidFallback(String),
     #[error("watch not found")]
     NotFound,
     #[error("unauthorized: {0}")]
@@ -410,8 +416,9 @@ pub struct SessionWatch {
     pub expire_on_dispatch: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     pub not_before: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub fallback_at: OffsetDateTime,
+    pub fallback_seconds: Option<i64>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub fallback_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -466,6 +473,7 @@ pub struct ClaimWatchInput {
     pub head_sha: Option<String>,
     pub cursor: Option<String>,
     pub ttl_seconds: Option<i64>,
+    /// Optional periodic fallback interval in seconds (`None` or `Some(0)` disables fallback).
     pub fallback_seconds: Option<i64>,
 }
 
@@ -475,6 +483,8 @@ pub struct PatchWatchInput {
     pub head_sha: Option<String>,
     pub cursor: Option<String>,
     pub ttl_seconds: Option<i64>,
+    /// Optional periodic fallback interval in seconds (`None` = unchanged, `Some(0)` = disable).
+    pub fallback_seconds: Option<i64>,
     pub resume: bool,
 }
 
@@ -784,6 +794,20 @@ pub fn validate_ttl_seconds(ttl_seconds: Option<i64>) -> Result<i64, WatchError>
         )));
     }
     Ok(ttl)
+}
+
+/// Validates optional periodic fallback interval in seconds.
+///
+/// `None` and `Some(0)` disable periodic fallback checks (event-only watch).
+/// Positive values must fall within `MIN_FALLBACK_SECS..=MAX_FALLBACK_SECS`.
+pub fn validate_fallback_seconds(fallback_seconds: Option<i64>) -> Result<Option<i64>, WatchError> {
+    match fallback_seconds.unwrap_or(DEFAULT_FALLBACK_SECS) {
+        0 => Ok(None),
+        secs if (MIN_FALLBACK_SECS..=MAX_FALLBACK_SECS).contains(&secs) => Ok(Some(secs)),
+        _ => Err(WatchError::InvalidFallback(format!(
+            "must be 0 (disabled) or between {MIN_FALLBACK_SECS} and {MAX_FALLBACK_SECS} seconds"
+        ))),
+    }
 }
 
 /// Deterministic prompt delivered to the woken session.

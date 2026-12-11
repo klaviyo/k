@@ -7,17 +7,17 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::domain::{
-    ClaimWatchInput, DEFAULT_FALLBACK_SECS, DispatchPhase, InboundSignal, PatchWatchInput,
-    SessionWatch, SignalApplyResult, SignalKind, WatchDispatch, WatchError, WatchStatus,
-    normalize_cursor, normalize_cursor_for_resource, normalize_head_sha, normalize_repo,
-    normalize_resource_key, normalize_role, validate_ttl_seconds,
+    ClaimWatchInput, DispatchPhase, InboundSignal, PatchWatchInput, SessionWatch,
+    SignalApplyResult, SignalKind, WatchDispatch, WatchError, WatchStatus, normalize_cursor,
+    normalize_cursor_for_resource, normalize_head_sha, normalize_repo, normalize_resource_key,
+    normalize_role, validate_fallback_seconds, validate_ttl_seconds,
 };
 
 macro_rules! watch_columns {
     () => {
         "id, principal, resource_key, role, thread_key, requester_id, status, head_sha, \
-         cursor, pending_cursor, pending_kinds, expire_on_dispatch, not_before, fallback_at, \
-         expires_at, created_at, updated_at"
+         cursor, pending_cursor, pending_kinds, expire_on_dispatch, not_before, \
+         fallback_seconds, fallback_at, expires_at, created_at, updated_at"
     };
 }
 
@@ -63,23 +63,21 @@ impl WatchStore {
             .map(|raw| normalize_cursor_for_resource(&resource_key, raw))
             .transpose()?;
         let ttl_secs = validate_ttl_seconds(input.ttl_seconds)?;
-        let fallback_secs = input
-            .fallback_seconds
-            .unwrap_or(DEFAULT_FALLBACK_SECS)
-            .clamp(60, 24 * 60 * 60);
+        let fallback_seconds = validate_fallback_seconds(input.fallback_seconds)?;
 
         let now = OffsetDateTime::now_utc();
-        let fallback_at = now + Duration::seconds(fallback_secs);
         let expires_at = now + Duration::seconds(ttl_secs);
+        let fallback_at = fallback_seconds.map(|secs| now + Duration::seconds(secs));
+        let fallback_seconds_db = fallback_seconds.map(|secs| secs as i32);
         let id = new_watch_id();
 
         let row = sqlx::query(concat!(
             "INSERT INTO watch.session_watches AS w (
                 id, principal, resource_key, role, thread_key, requester_id,
                 status, head_sha, cursor, pending_cursor, pending_kinds,
-                expire_on_dispatch, not_before, fallback_at, expires_at
+                expire_on_dispatch, not_before, fallback_seconds, fallback_at, expires_at
              )
-             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, NULL, '{}', false, NULL, $9, $10)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, NULL, '{}', false, NULL, $9, $10, $11)
              ON CONFLICT (principal, resource_key, role)
              WHERE status IN ('active', 'paused')
              DO UPDATE SET
@@ -91,6 +89,7 @@ impl WatchStore {
                         THEN EXCLUDED.cursor
                     ELSE w.cursor
                 END,
+                fallback_seconds = EXCLUDED.fallback_seconds,
                 fallback_at = EXCLUDED.fallback_at,
                 expires_at = EXCLUDED.expires_at,
                 updated_at = now()
@@ -105,6 +104,7 @@ impl WatchStore {
         .bind(input.requester_id.as_deref())
         .bind(head_sha.as_deref())
         .bind(cursor.as_deref())
+        .bind(fallback_seconds_db)
         .bind(fallback_at)
         .bind(expires_at)
         .fetch_one(&self.pool)
@@ -139,11 +139,19 @@ impl WatchStore {
         } else {
             None
         };
+        let now = OffsetDateTime::now_utc();
         let expires_at = input
             .ttl_seconds
             .map(|ttl| validate_ttl_seconds(Some(ttl)))
             .transpose()?
-            .map(|secs| OffsetDateTime::now_utc() + Duration::seconds(secs));
+            .map(|secs| now + Duration::seconds(secs));
+        let update_fallback = input.fallback_seconds.is_some();
+        let fallback_seconds = match input.fallback_seconds {
+            Some(secs) => validate_fallback_seconds(Some(secs))?,
+            None => None,
+        };
+        let fallback_seconds_db = fallback_seconds.map(|secs| secs as i32);
+        let fallback_at = fallback_seconds.map(|secs| now + Duration::seconds(secs));
 
         let row = sqlx::query(concat!(
             "UPDATE watch.session_watches
@@ -156,6 +164,8 @@ impl WatchStore {
                      ELSE cursor
                  END,
                  expires_at = COALESCE($4, expires_at),
+                 fallback_seconds = CASE WHEN $7 THEN $8 ELSE fallback_seconds END,
+                 fallback_at = CASE WHEN $7 THEN $9 ELSE fallback_at END,
                  status = CASE WHEN $5 AND status = 'paused' THEN 'active' ELSE status END,
                  updated_at = now()
              WHERE id = $1
@@ -170,6 +180,9 @@ impl WatchStore {
         .bind(expires_at)
         .bind(input.resume)
         .bind(cursor.as_deref())
+        .bind(update_fallback)
+        .bind(fallback_seconds_db)
+        .bind(fallback_at)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(WatchError::NotFound)?;
@@ -434,13 +447,10 @@ impl WatchStore {
         Ok(result.rows_affected())
     }
 
-    /// Atomically drains due watches (either debounced `pending_kinds` or overdue `fallback_at`)
-    /// into single-flight `watch.watch_dispatches` rows in `prepared` phase.
-    pub async fn prepare_due_dispatches(
-        &self,
-        limit: i64,
-        fallback_secs: i64,
-    ) -> Result<u64, WatchError> {
+    /// Atomically drains due watches (either debounced `pending_kinds` or an explicitly
+    /// configured overdue `fallback_at`) into single-flight `watch.watch_dispatches` rows
+    /// in `prepared` phase.
+    pub async fn prepare_due_dispatches(&self, limit: i64) -> Result<u64, WatchError> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
@@ -450,7 +460,7 @@ impl WatchStore {
                AND w.expires_at > now()
                AND (
                    (cardinality(w.pending_kinds) > 0 AND (w.not_before IS NULL OR w.not_before <= now()))
-                   OR w.fallback_at <= now()
+                   OR (w.fallback_at IS NOT NULL AND w.fallback_at <= now())
                )
                AND NOT EXISTS (
                    SELECT 1 FROM watch.watch_dispatches d
@@ -466,7 +476,6 @@ impl WatchStore {
         .await?;
 
         let mut prepared = 0_u64;
-        let fallback_interval = fallback_secs.max(60) as f64;
 
         for row in &rows {
             let watch = watch_from_row(row)?;
@@ -509,12 +518,15 @@ impl WatchStore {
                      pending_cursor = NULL,
                      expire_on_dispatch = false,
                      not_before = NULL,
-                     fallback_at = now() + make_interval(secs => $2),
+                     fallback_at = CASE
+                         WHEN fallback_seconds IS NOT NULL
+                             THEN now() + make_interval(secs => fallback_seconds)
+                         ELSE NULL
+                     END,
                      updated_at = now()
                  WHERE id = $1",
             )
             .bind(&watch.id)
-            .bind(fallback_interval)
             .execute(&mut *tx)
             .await?;
 
@@ -882,6 +894,9 @@ fn watch_from_row(row: &PgRow) -> Result<SessionWatch, WatchError> {
         pending_kinds,
         expire_on_dispatch: row.try_get("expire_on_dispatch")?,
         not_before: row.try_get("not_before")?,
+        fallback_seconds: row
+            .try_get::<Option<i32>, _>("fallback_seconds")?
+            .map(i64::from),
         fallback_at: row.try_get("fallback_at")?,
         expires_at: row.try_get("expires_at")?,
         created_at: row.try_get("created_at")?,

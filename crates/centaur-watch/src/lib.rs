@@ -11,12 +11,12 @@ pub mod store;
 pub use domain::{
     AllowAllAuthorizer, ClaimWatchInput, DEFAULT_BUSY_DEFER_SECS, DEFAULT_DISPATCH_LEASE_SECS,
     DEFAULT_FALLBACK_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_ROLE, DEFAULT_TTL_SECS, DispatchPhase,
-    GithubSignalKind, InboundSignal, LinearSignalKind, MAX_DEBOUNCE_SECS, MAX_TTL_SECS,
-    MIN_TTL_SECS, PatchWatchInput, ResourceAuthorizer, SessionWatch, SignalApplyResult, SignalKind,
-    SlackSignalKind, WatchDispatch, WatchError, WatchStatus, WatchSystemSignalKind,
-    format_wake_prompt, format_wake_summary, normalize_cursor, normalize_cursor_for_resource,
-    normalize_head_sha, normalize_repo, normalize_resource_key, normalize_role,
-    validate_ttl_seconds,
+    GithubSignalKind, InboundSignal, LinearSignalKind, MAX_DEBOUNCE_SECS, MAX_FALLBACK_SECS,
+    MAX_TTL_SECS, MIN_FALLBACK_SECS, MIN_TTL_SECS, PatchWatchInput, ResourceAuthorizer,
+    SessionWatch, SignalApplyResult, SignalKind, SlackSignalKind, WatchDispatch, WatchError,
+    WatchStatus, WatchSystemSignalKind, format_wake_prompt, format_wake_summary, normalize_cursor,
+    normalize_cursor_for_resource, normalize_head_sha, normalize_repo, normalize_resource_key,
+    normalize_role, validate_fallback_seconds, validate_ttl_seconds,
 };
 pub use migrate::run as run_migrations;
 pub use store::WatchStore;
@@ -248,6 +248,29 @@ mod tests {
             MAX_TTL_SECS
         );
         assert!(validate_ttl_seconds(Some(MIN_TTL_SECS - 1)).is_err());
+
+        assert_eq!(validate_fallback_seconds(None).unwrap(), None);
+        assert_eq!(validate_fallback_seconds(Some(0)).unwrap(), None);
+        assert_eq!(
+            validate_fallback_seconds(Some(MIN_FALLBACK_SECS)).unwrap(),
+            Some(MIN_FALLBACK_SECS)
+        );
+        assert_eq!(
+            validate_fallback_seconds(Some(MAX_FALLBACK_SECS)).unwrap(),
+            Some(MAX_FALLBACK_SECS)
+        );
+        assert!(matches!(
+            validate_fallback_seconds(Some(-1)),
+            Err(WatchError::InvalidFallback(_))
+        ));
+        assert!(matches!(
+            validate_fallback_seconds(Some(MIN_FALLBACK_SECS - 1)),
+            Err(WatchError::InvalidFallback(_))
+        ));
+        assert!(matches!(
+            validate_fallback_seconds(Some(MAX_FALLBACK_SECS + 1)),
+            Err(WatchError::InvalidFallback(_))
+        ));
         assert!(validate_ttl_seconds(Some(MAX_TTL_SECS + 1)).is_err());
 
         let ci: InboundSignal = serde_json::from_str(r#"{"kind":"github.ci_failed"}"#).unwrap();

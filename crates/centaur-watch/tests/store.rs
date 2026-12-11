@@ -1,6 +1,6 @@
 use centaur_watch::{
-    ClaimWatchInput, InboundSignal, PatchWatchInput, WatchDispatch, WatchError, WatchStatus,
-    WatchStore, run_migrations,
+    ClaimWatchInput, InboundSignal, PatchWatchInput, SignalKind, WatchDispatch, WatchError,
+    WatchStatus, WatchStore, run_migrations,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -11,7 +11,7 @@ async fn signal(store: &WatchStore, value: Value) -> u64 {
 }
 
 async fn dispatch(store: &WatchStore) -> WatchDispatch {
-    assert_eq!(store.prepare_due_dispatches(10, 900).await.unwrap(), 1);
+    assert_eq!(store.prepare_due_dispatches(10).await.unwrap(), 1);
     let mut dispatches = store.claim_pending_dispatches(10, 60).await.unwrap();
     assert_eq!(dispatches.len(), 1);
     dispatches.pop().unwrap()
@@ -66,6 +66,13 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
     .await
     .unwrap();
     run_migrations(&pool).await.unwrap();
+    let legacy_fallbacks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM watch.session_watches WHERE principal = 'legacy' AND fallback_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_fallbacks, 0);
     let migrated: Vec<String> = sqlx::query_scalar(
         "SELECT resource_key FROM watch.session_watches WHERE principal = 'legacy' ORDER BY resource_key COLLATE \"C\"",
     )
@@ -94,6 +101,55 @@ async fn watch_store_preserves_pending_work_and_only_commits_successful_watermar
         fallback_seconds: None,
     };
     let watch = store.claim(&input).await.unwrap();
+    assert_eq!(watch.fallback_seconds, None);
+    assert_eq!(watch.fallback_at, None);
+    assert_eq!(store.prepare_due_dispatches(10).await.unwrap(), 0);
+
+    // Explicitly passing fallback_seconds: 0 also keeps periodic fallback disabled.
+    input.fallback_seconds = Some(0);
+    let zero_fallback = store.claim(&input).await.unwrap();
+    assert_eq!(zero_fallback.fallback_seconds, None);
+    assert_eq!(zero_fallback.fallback_at, None);
+    input.fallback_seconds = None;
+
+    // Opting into periodic fallback schedules and dispatches `watch.fallback` when due,
+    // re-arms with the watch's configured interval, and can be disabled again via patch(0).
+    let with_fallback = store
+        .patch(
+            "test",
+            &watch.id,
+            &PatchWatchInput {
+                fallback_seconds: Some(120),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_fallback.fallback_seconds, Some(120));
+    assert!(with_fallback.fallback_at.is_some());
+    sqlx::query(
+        "UPDATE watch.session_watches SET fallback_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(&watch.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let fallback_dispatch = dispatch(&store).await;
+    assert_eq!(fallback_dispatch.kinds, vec![SignalKind::FALLBACK]);
+    complete(&store, &fallback_dispatch).await;
+    let disabled_fallback = store
+        .patch(
+            "test",
+            &watch.id,
+            &PatchWatchInput {
+                fallback_seconds: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_fallback.fallback_seconds, None);
+    assert_eq!(disabled_fallback.fallback_at, None);
     let reply = json!({
         "kind": "slack.message", "kinds": ["slack.message"],
         "resource_key": input.resource_key, "cursor": "10.1", "debounce_seconds": 0

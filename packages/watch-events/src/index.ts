@@ -91,7 +91,8 @@ export interface SessionWatch {
   pending_kinds: WatchSignalKind[];
   expire_on_dispatch: boolean;
   not_before: string | null;
-  fallback_at: string;
+  fallback_seconds: number | null;
+  fallback_at: string | null;
   expires_at: string;
   created_at: string;
   updated_at: string;

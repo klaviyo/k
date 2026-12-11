@@ -237,6 +237,7 @@ Sandbox entrypoint and wrappers:
 | Env var | Set from | Controls |
 | --- | --- | --- |
 | `CENTAUR_HARNESS_CONFIG_DIR` | Sandbox image or `sandbox.extraEnv`. | Harness config directory and optional adapter executable. |
+| `CENTAUR_GIT_BRANCH_PREFIX` | `sandbox.extraEnv`; defaults to `centaur`. | Prefix for branches created by `git-branch` (`<prefix>/<slug>-<timestamp>`). |
 | `CENTAUR_SKILL_DIRS` | Chart-rendered from `overlays.sources[*].skillsSubdir` (default `.agents/skills`) through `SESSION_SANDBOX_EXTRA_ENV`. | Ordered skill directories copied into the agent workspace. |
 | `CENTAUR_CODEMODE_CONNECTORS` | Chart-rendered from `overlays.sources[*].connectorsSubdir` (default `connectors`) through `SESSION_SANDBOX_EXTRA_ENV`, appended to the image's `/opt/centaur/connectors` in source order. | Ordered connector roots for the Code Mode sandbox process; a later root shadows earlier ones, and missing roots are skipped. |
 | `COMPANY_CONTEXT_API_URL` | Chart-rendered through `SESSION_SANDBOX_EXTRA_ENV` when `companyContext.enabled`, or `sandbox.extraEnv`. | Company-context query API that the `company_context` Code Mode connector and the `slack search` command call through the sandbox proxy, which injects the sandbox token. Unset disables both. |

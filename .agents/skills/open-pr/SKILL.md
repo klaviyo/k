@@ -17,7 +17,7 @@ git-branch <org/repo> <branch-slug>
 # e.g. git-branch paradigmxyz/centaur fix-auth-token-refresh
 ```
 
-   The clone lives at `~/branches/<org>/<repo>` on `centaur/<branch-slug>-<timestamp>`.
+   The clone lives at `~/branches/<org>/<repo>` on `<prefix>/<branch-slug>-<timestamp>` (`centaur` by default, or `CENTAUR_GIT_BRANCH_PREFIX`).
 3. Make the change there and run the repo's checks for the changed surfaces.
 4. Commit with a Conventional Commit message, push, and open the PR with `gh pr create`. Use a Conventional Commit title.
 5. Add the `Prompted by: ...` attribution line required by the system prompt to the PR body.

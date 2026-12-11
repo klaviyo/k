@@ -10,6 +10,16 @@ COPY services/iron-proxy/iron-proxy.yaml /usr/local/share/iron-proxy/proxy.yaml.
 COPY services/iron-proxy/iron-proxy-tenancy.yaml /usr/local/share/iron-proxy/tenancy.yaml
 COPY --chmod=755 services/iron-proxy/entrypoint.sh /entrypoint.sh
 
+# Run as a fixed non-root user. USER root above is only for `apk add`. 65532 is
+# the uid the upstream iron-proxy Helm chart runs the image as. The entrypoint
+# writes only to /etc/iron-proxy and /certs; pods mount both as emptyDirs, and
+# they are pre-created here so the image also starts without those mounts.
+RUN addgroup -g 65532 -S iron-proxy \
+    && adduser -u 65532 -S -D -H -G iron-proxy iron-proxy \
+    && mkdir -p /etc/iron-proxy /certs \
+    && chown -R 65532:65532 /etc/iron-proxy /certs
+USER 65532:65532
+
 EXPOSE 8080
 
 ENTRYPOINT ["/entrypoint.sh"]

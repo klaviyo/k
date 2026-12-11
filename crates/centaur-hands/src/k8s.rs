@@ -68,6 +68,8 @@ const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
 /// The sidecar's management API, as for sandbox iron-proxies; the chart's
 /// NetworkPolicies open the same port.
 const PROXY_MANAGEMENT_PORT: u16 = 9092;
+/// Non-root uid/gid the iron-proxy image runs as (its Dockerfile `USER`).
+const PROXY_UID: i64 = 65532;
 
 const PROXY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_ACK_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -680,6 +682,9 @@ impl KubernetesHandInfra {
                     drop: Some(vec!["ALL".to_owned()]),
                     ..Default::default()
                 }),
+                run_as_group: Some(PROXY_UID),
+                run_as_non_root: Some(true),
+                run_as_user: Some(PROXY_UID),
                 seccomp_profile: Some(SeccompProfile {
                     type_: "RuntimeDefault".to_owned(),
                     ..Default::default()

@@ -43,6 +43,8 @@ const CA_CERT_FILE: &str = "ca-cert.pem";
 const CA_KEY_FILE: &str = "ca-key.pem";
 const PROXY_MANAGEMENT_PORT: u16 = 9092;
 const PROXY_HEALTH_PORT: u16 = 9090;
+/// Non-root uid/gid the iron-proxy image runs as (its Dockerfile `USER`).
+const PROXY_UID: i64 = 65532;
 // Managed-mode proxies carry no rendered config; these local listen/TLS
 // settings (everything the control plane does not own) are passed as IRON_*
 // env vars instead. The CA paths match where the entrypoint copies the
@@ -1879,12 +1881,17 @@ fn iron_proxy_container(
         // the same 150s failure tolerance.
         readiness_probe: Some(health_probe(Some(1), Some(150))),
         liveness_probe: Some(health_probe(None, None)),
+        // Non-root with no capabilities: the DNS listener on :53 relies on
+        // the pod's net.ipv4.ip_unprivileged_port_start allowing it.
         security_context: Some(SecurityContext {
             allow_privilege_escalation: Some(false),
             capabilities: Some(Capabilities {
                 drop: Some(vec!["ALL".to_owned()]),
                 ..Default::default()
             }),
+            run_as_group: Some(PROXY_UID),
+            run_as_non_root: Some(true),
+            run_as_user: Some(PROXY_UID),
             seccomp_profile: Some(k8s_openapi::api::core::v1::SeccompProfile {
                 type_: "RuntimeDefault".to_owned(),
                 ..Default::default()
@@ -3161,6 +3168,32 @@ mod tests {
                 .resources
                 .is_none()
         );
+    }
+
+    #[test]
+    fn iron_proxy_container_runs_as_non_root_without_capabilities() {
+        let id = SandboxId::new("asbx-test");
+        let iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
+
+        let security_context = deployment.spec.template.spec.as_ref().unwrap().containers[0]
+            .security_context
+            .as_ref()
+            .unwrap();
+        assert_eq!(security_context.run_as_non_root, Some(true));
+        assert_eq!(security_context.run_as_user, Some(PROXY_UID));
+        assert_eq!(security_context.run_as_group, Some(PROXY_UID));
+        assert_eq!(security_context.allow_privilege_escalation, Some(false));
+        let capabilities = security_context.capabilities.as_ref().unwrap();
+        assert_eq!(capabilities.drop, Some(vec!["ALL".to_owned()]));
+        assert_eq!(capabilities.add, None);
     }
 
     #[test]

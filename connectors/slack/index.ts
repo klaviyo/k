@@ -383,7 +383,7 @@ export async function channel_history(
  * A thread, oldest first. Slack's `conversations.replies` always includes the
  * parent (`ts === thread_ts`) as `messages[0]` on the first page, even with
  * `oldest` and `inclusive: false`. Filter for `ts > oldest` for strictly newer
- * replies and read `messages[0].reactions` for reactions on the parent.
+ * replies.
  * From `https://…/archives/C123/p1700000000123456`, channel is C123 and ts 1700000000.123456.
  */
 export async function thread_replies(

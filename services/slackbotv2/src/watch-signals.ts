@@ -1,13 +1,16 @@
-import type { InboundWatchSignal, SlackWatchSignalKind } from '@centaur/watch-events'
+import {
+  postWatchSignals,
+  WatchSignalRelayError,
+  type InboundWatchSignal,
+  type SlackWatchSignalKind
+} from '@centaur/watch-events'
 import { sessionThreadKey } from './session-api'
-import { isUnverifiedSlackConnectReaction } from './slack-events'
 import type { SlackbotV2Options } from './types'
-import { errorMessage, isJsonObject, stringValue } from './utils'
+import { isJsonObject, stringValue } from './utils'
 
+export { WatchSignalRelayError }
 export type { SlackWatchSignalKind }
-export type WatchSignalPayload = InboundWatchSignal<SlackWatchSignalKind> & {
-  origin_thread_key?: string
-}
+export type WatchSignalPayload = InboundWatchSignal<SlackWatchSignalKind>
 
 type WatchMappingOptions = Pick<SlackbotV2Options, 'botSlug' | 'botUserId' | 'ignoredWatchBotUserIds'>
 
@@ -17,18 +20,10 @@ export type WatchRelayConfig = WatchMappingOptions & Pick<
   SlackbotV2Options, 'apiUrl' | 'apiKey' | 'fetch' | 'logger' | 'watchEventDeduper'
 > & {
   timeoutMs?: number
-}
-
-export class WatchSignalRelayError extends Error {
-  constructor(message: string, readonly status?: number) {
-    super(message)
-    this.name = 'WatchSignalRelayError'
-  }
+  retryDelayMs?: number
 }
 
 const REPLY_SUBTYPES = new Set(['thread_broadcast', 'file_share', 'bot_message', 'me_message'])
-const DEFAULT_RELAY_TIMEOUT_MS = 2_000
-const RELAY_RETRY_DELAY_MS = 250
 
 /** Claim each Slack event once across the bot instances in this process. */
 export function createWatchEventDeduper(maxEntries = 2_000, ttlMs = 60_000): WatchEventDeduper {
@@ -55,14 +50,14 @@ function isSlackTimestamp(value: unknown): value is string {
   return typeof value === 'string' && /^\d+\.\d+$/.test(value)
 }
 
-/** Map accepted Slack events to pointers without forwarding webhook content. */
+/** Map accepted Slack thread reply events to pointers without forwarding webhook content. */
 export function mapSlackWebhookToWatchSignals(
   rawPayload: unknown,
   options: WatchMappingOptions = {}
 ): WatchSignalPayload[] {
   if (!isJsonObject(rawPayload) || rawPayload.type !== 'event_callback') return []
   const event = rawPayload.event
-  if (!isJsonObject(event)) return []
+  if (!isJsonObject(event) || event.type !== 'message') return []
 
   const botProfile = isJsonObject(event.bot_profile) ? event.bot_profile : undefined
   const ignoredBotUserIds = options.ignoredWatchBotUserIds?.()
@@ -70,33 +65,17 @@ export function mapSlackWebhookToWatchSignals(
     typeof userId === 'string' && (userId === options.botUserId || ignoredBotUserIds?.has(userId))
   )) return []
 
-  if (event.type === 'message') {
-    const { channel, subtype, thread_ts: threadTs, ts } = event
-    if (subtype !== undefined && (typeof subtype !== 'string' || !REPLY_SUBTYPES.has(subtype))) return []
-    if (!isSlackChannel(channel) || !isSlackTimestamp(threadTs) || !isSlackTimestamp(ts) || ts === threadTs) return []
-    return [{
-      kind: 'slack.message',
-      resource_key: `slack:thread:${channel.toUpperCase()}:${threadTs}`,
-      origin_thread_key: sessionThreadKey(options, `slack:${channel}:${threadTs}`),
-      cursor: ts,
-      debounce_seconds: 5
-    }]
-  }
+  const { channel, subtype, thread_ts: threadTs, ts } = event
+  if (subtype !== undefined && (typeof subtype !== 'string' || !REPLY_SUBTYPES.has(subtype))) return []
+  if (!isSlackChannel(channel) || !isSlackTimestamp(threadTs) || !isSlackTimestamp(ts) || ts === threadTs) return []
 
-  if (event.type === 'reaction_added') {
-    if (isUnverifiedSlackConnectReaction(rawPayload, event)) return []
-    const { item } = event
-    if (!isJsonObject(item) || item.type !== 'message') return []
-    if (!isSlackChannel(item.channel) || !isSlackTimestamp(item.ts)) return []
-    // The target matches parent reactions (item.ts === thread_ts). Reactions leave the reply cursor alone.
-    return [{
-      kind: 'slack.reaction_added',
-      resource_key: `slack:thread:${item.channel.toUpperCase()}:${item.ts}`,
-      debounce_seconds: 5
-    }]
-  }
-
-  return []
+  return [{
+    kind: 'slack.message',
+    resource_key: `slack:thread:${channel.toUpperCase()}:${threadTs}`,
+    origin_thread_key: sessionThreadKey(options, `slack:${channel}:${threadTs}`),
+    cursor: ts,
+    debounce_seconds: 5
+  }]
 }
 
 export async function relaySlackWatchSignals(rawBody: string, config: WatchRelayConfig): Promise<number> {
@@ -113,36 +92,16 @@ export async function relaySlackWatchSignals(rawBody: string, config: WatchRelay
   const eventId = stringValue(payload.event_id)
   if (eventId && config.watchEventDeduper && !config.watchEventDeduper(eventId)) return 0
 
-  const fetchFn = config.fetch ?? fetch
-  const url = `${config.apiUrl.replace(/\/+$/, '')}/api/internal/watch/signals`
-  const headers: Record<string, string> = { 'content-type': 'application/json' }
-  if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`
-  const timeoutMs = config.timeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS
-
-  let relayed = 0
-  for (const signal of signals) {
-    const body = JSON.stringify(signal)
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise(resolve => setTimeout(resolve, RELAY_RETRY_DELAY_MS))
-      let response: Response
-      try {
-        response = await fetchFn(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(timeoutMs) })
-      } catch (error) {
-        if (attempt === 0) continue
-        throw new WatchSignalRelayError(`watch signal relay network error: ${errorMessage(error)}`)
-      }
-      if (response.ok) {
-        relayed++
-        break
-      }
-      const { status } = response
-      if (status >= 400 && status < 500 && status !== 429) {
-        config.logger?.warn('slackbotv2_watch_signal_relay_rejected', { status, slack_event_id: eventId })
-        break
-      }
-      if (attempt === 0 && (status === 429 || status >= 500)) continue
-      throw new WatchSignalRelayError(`watch signal relay returned HTTP ${status}`, status)
+  return postWatchSignals(signals, {
+    apiUrl: config.apiUrl,
+    apiKey: config.apiKey,
+    fetch: config.fetch,
+    timeoutMs: config.timeoutMs,
+    retries: 1,
+    retryDelayMs: config.retryDelayMs,
+    ignoreClientErrors: true,
+    onClientError: ({ status }) => {
+      config.logger?.warn('slackbotv2_watch_signal_relay_rejected', { status, slack_event_id: eventId })
     }
-  }
-  return relayed
+  })
 }

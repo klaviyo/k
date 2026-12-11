@@ -24,7 +24,6 @@ type RawSlackEvent = {
 type RawSlackEnvelope = {
   event?: JsonValue
   event_id?: JsonValue
-  is_ext_shared_channel?: JsonValue
   team_id?: JsonValue
   type?: JsonValue
 }
@@ -239,24 +238,12 @@ function externalSlackTeamId(event: RawSlackEvent): string | undefined {
   return externalSlackTeamIdForHome(stringValue(event.team_id), event)
 }
 
-/** A shared-channel reaction needs actor team metadata for the webhook allowlist check. */
-export function isUnverifiedSlackConnectReaction(payload: RawSlackEnvelope, event: RawSlackEvent): boolean {
-  // Envelope authorizations identify app installations, not the reactor's team.
-  return payload.is_ext_shared_channel === true && (
-    !stringValue(payload.team_id) || !slackEventTeamCandidates(event).some(candidate => stringValue(candidate))
-  )
-}
-
-function slackEventTeamCandidates(event: RawSlackEvent): (JsonValue | undefined)[] {
-  return [event.user_team, event.source_team, event.team]
-}
-
 function externalSlackTeamIdForHome(
   homeTeamId: string | undefined,
   event: RawSlackEvent
 ): string | undefined {
   if (!homeTeamId) return undefined
-  for (const candidate of slackEventTeamCandidates(event)) {
+  for (const candidate of [event.user_team, event.source_team, event.team]) {
     const teamId = stringValue(candidate)
     if (teamId && teamId !== homeTeamId) return teamId
   }

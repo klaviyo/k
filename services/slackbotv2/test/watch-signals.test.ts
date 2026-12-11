@@ -20,7 +20,6 @@ const TEAM_ID = 'THOME'
 const CHANNEL = 'C123ABC'
 const THREAD_TS = '1700000000.123456'
 const REPLY_TS = '1700000001.000001'
-const REACTION_TS = '1700000002.000001'
 
 const message = {
   type: 'message',
@@ -31,13 +30,6 @@ const message = {
   text: 'Reply content',
   username: 'Sender name',
   channel_name: 'Channel name'
-}
-const reaction = {
-  type: 'reaction_added',
-  user: 'UHUMAN',
-  item: { type: 'message', channel: CHANNEL.toLowerCase(), ts: THREAD_TS },
-  event_ts: REACTION_TS,
-  reaction: 'eyes'
 }
 const messageSignal: WatchSignalPayload = {
   kind: 'slack.message',
@@ -51,7 +43,7 @@ function envelope(event: Record<string, unknown>) {
   return { type: 'event_callback', team_id: TEAM_ID, event_id: 'EvTEST', event }
 }
 
-function signedRequest(event: Record<string, unknown> = reaction, envelopeFields = {}) {
+function signedRequest(event: Record<string, unknown> = message, envelopeFields = {}) {
   const timestamp = String(Math.floor(Date.now() / 1000))
   const body = JSON.stringify({ ...envelope(event), ...envelopeFields })
   const signature = createHmac('sha256', SIGNING_SECRET).update(`v0:${timestamp}:${body}`).digest('hex')
@@ -134,22 +126,12 @@ describe('mapSlackWebhookToWatchSignals', () => {
   it('ignores other envelope and event types', () => {
     expect(mapSlackWebhookToWatchSignals({ type: 'url_verification', event: message })).toEqual([])
     expect(mapSlackWebhookToWatchSignals(envelope({ ...message, type: 'app_mention' }))).toEqual([])
+    expect(mapSlackWebhookToWatchSignals(envelope({
+      type: 'reaction_added',
+      user: 'UHUMAN',
+      item: { type: 'message', channel: CHANNEL, ts: THREAD_TS }
+    }))).toEqual([])
     expect(mapSlackWebhookToWatchSignals(null)).toEqual([])
-  })
-
-  it('uses the reacted-to message timestamp as the key and leaves the cursor unset', () => {
-    expect(mapSlackWebhookToWatchSignals(envelope(reaction))).toEqual([{
-      kind: 'slack.reaction_added',
-      resource_key: `slack:thread:${CHANNEL}:${THREAD_TS}`,
-      debounce_seconds: 5
-    }])
-  })
-
-  it('ignores self-reactions, unsupported item types and invalid reaction pointers', () => {
-    expect(mapSlackWebhookToWatchSignals(envelope({ ...reaction, user: BOT_USER_ID }), { botUserId: BOT_USER_ID })).toEqual([])
-    expect(mapSlackWebhookToWatchSignals(envelope({ ...reaction, item: { ...reaction.item, type: 'file' } }))).toEqual([])
-    expect(mapSlackWebhookToWatchSignals(envelope({ ...reaction, item: { ...reaction.item, channel: '' } }))).toEqual([])
-    expect(mapSlackWebhookToWatchSignals(envelope({ ...reaction, item: { ...reaction.item, ts: '' } }))).toEqual([])
   })
 })
 
@@ -306,23 +288,6 @@ describe('Slack watch signal webhook', () => {
     expect(await defaultBot.drain(1_000)).toBe(0)
     expect(await namedBot.drain(1_000)).toBe(0)
     expect(fetch).toHaveBeenCalledTimes(1)
-  })
-
-  it.each([
-    ['unknown actor team', {}, false],
-    ['local actor team', { user_team: TEAM_ID }, true],
-    ['allowlisted actor team', { team: 'TALLOWED' }, true],
-    ['unallowlisted actor team', { source_team: 'TEXTERNAL' }, false]
-  ])('acknowledges a Slack Connect reaction with %s and enforces the relay gate', async (_label, actor, relays) => {
-    const fetch = mock(async () => new Response(null, { status: 204 }))
-    const { app, drain } = createTestBot(fetch, { allowedExternalTeamIds: ['TALLOWED'] })
-    const response = await app.fetch(signedRequest({ ...reaction, ...actor }, {
-      is_ext_shared_channel: true,
-      authorizations: [{ team_id: TEAM_ID, user_id: BOT_USER_ID, is_bot: true }]
-    }))
-    expect(response.status).toBe(200)
-    expect(await drain(1_000)).toBe(0)
-    expect(fetch).toHaveBeenCalledTimes(relays ? 1 : 0)
   })
 
   it('skips relaying when watch signals are disabled', async () => {

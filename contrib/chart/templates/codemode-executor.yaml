@@ -247,6 +247,10 @@ spec:
             capabilities:
               drop:
                 - ALL
+            # The iron-proxy image's non-root USER.
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
